@@ -32,7 +32,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ReliefThreshold,
 	ReliefNeighbourhood,
 	SilhouetteTextureSource,
-	ProfileAngle)
+	ProfileAngle,
+	ReliefRuleVersion)
 
 namespace
 {
@@ -51,6 +52,9 @@ ScreenSpaceDisplacementMapping::CommonBufferData ScreenSpaceDisplacementMapping:
 		data.ReliefThreshold = settings.ReliefThreshold;
 		data.ReliefReferenceMipBias = static_cast<float>(settings.ReliefNeighbourhood);
 		data.SilhouettesEnabled = (silhouetteTargetsAllocated && settings.EnableSilhouettes && settings.SilhouetteScale > 0.0f) ? 1u : 0u;
+		// The debug view keeps running after the menu closes, so only feed it the relief while the menu is open:
+		// gameplay must never see the region relief in Masks2.z in place of the silhouette protrusion
+		data.ReliefDebug = (globals::menu->IsOpen() && showDebugView && debugChannel == 3 && silhouetteTargetsAllocated) ? 1u : 0u;
 	}
 	return data;
 }
@@ -128,8 +132,9 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 		ImGui::SliderFloat(T(TKEY("relief_threshold"), "Relief Threshold"), &settings.ReliefThreshold, kMinReliefThreshold, kMaxReliefThreshold, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("relief_threshold_tooltip"),
-								  "How much a point must stand out from the relief around it before it can extend an outline. "
-								  "Raise it if smooth objects such as tree trunks grow a fringe; lower it if walls lose their notches."));
+								  "How far, in game units, a region of the surface must stand out from the relief around it before it can "
+								  "extend an outline. Measured on the relief the parallax draws, so the same value works with any texture "
+								  "pack. Raise it if smooth objects such as tree trunks grow a fringe; lower it if walls lose their notches."));
 		}
 
 		uint minNeighbourhood = kMinReliefNeighbourhood;
@@ -200,11 +205,12 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 		"Depth offset: red is closer than the polygon (raised relief), blue farther (recessed), black no parallax. "
 		"Protrusion: green, only relief that stands out enough from its surroundings to extend outlines (Relief Threshold). "
 		"Coverage: pixels silhouettes added to outlines, cyan where they continue the surface's texture, magenta where they repeat the edge pixel. "
-		"Profile: white where relief extends outlines fully, fading to black where the surface is seen face-on."));
+		"Profile: white where relief extends outlines fully, fading to black where the surface is seen face-on. "
+		"Relief: how far each region stands out, in game units (Visual Range = full yellow); green where it passes Relief Threshold. While shown, silhouettes follow it instead of the normal protrusion."));
 
 	ImGui::Checkbox(T(TKEY("show_depth_offset"), "Show Depth Offset"), &showDebugView);
 	const char* channels[] = { T(TKEY("debug_channel_depth_offset"), "Depth Offset"), T(TKEY("debug_channel_protrusion"), "Protrusion"),
-		T(TKEY("debug_channel_profile"), "Profile") };
+		T(TKEY("debug_channel_profile"), "Profile"), T(TKEY("debug_channel_relief"), "Relief") };
 	ImGui::Combo(T(TKEY("debug_channel"), "Channel"), &debugChannel, channels, IM_ARRAYSIZE(channels));
 	ImGui::Checkbox(T(TKEY("show_silhouette_coverage"), "Show Silhouette Coverage"), &showSilhouetteCoverage);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -243,8 +249,13 @@ void ScreenSpaceDisplacementMapping::DrawDebugView()
 	// only while the silhouette passes run; without them the profile channel falls back to protrusion
 	const bool silhouetteData = IsSilhouetteActive() && texSilhouette && silhouetteCB;
 	const bool coverage = showSilhouetteCoverage && silhouetteData;
-	const uint mode = coverage ? 2u : (debugChannel == 2 ? (silhouetteData ? 3u : 1u) : static_cast<uint>(std::clamp(debugChannel, 0, 1)));
-	const bool silhouetteBindings = mode >= 2;
+	// Channel 3 (relief) reads Masks2.z, written by the material pass while ReliefDebug is set, so it needs
+	// no silhouette bindings; coverage (2) and profile (3) do. Channel 2 (profile) falls back to protrusion
+	// without this frame's silhouette data.
+	const uint mode = coverage ? 2u :
+	                             (debugChannel == 3 ? 4u :
+													  (debugChannel == 2 ? (silhouetteData ? 3u : 1u) : static_cast<uint>(std::clamp(debugChannel, 0, 1))));
+	const bool silhouetteBindings = mode == 2 || mode == 3;
 
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
@@ -286,7 +297,7 @@ void ScreenSpaceDisplacementMapping::DrawDebugView()
 		}
 	}
 
-	debugViewCB->Update(DebugViewCB{ .VisualRange = debugVisualRange, .Mode = mode, .pad0 = { 0.0f, 0.0f } });
+	debugViewCB->Update(DebugViewCB{ .VisualRange = debugVisualRange, .Mode = mode, .ReliefThreshold = settings.ReliefThreshold, .pad0 = 0.0f });
 
 	// Coverage applies the resolve's colour-source rule and profile the scatter's weight, so both need the
 	// depth and the silhouette constants; silhouetteCB still holds this frame's values because
@@ -317,6 +328,12 @@ void ScreenSpaceDisplacementMapping::DrawDebugView()
 
 void ScreenSpaceDisplacementMapping::LoadSettings(json& o_json)
 {
+	// ReliefThreshold changed from a normalized 0-1 fraction to a length in game units; an older value read as
+	// game units would mean something unrelated (0 would extend almost everything), so reset it once per schema bump
+	const bool legacyRelief = !o_json.contains("ReliefRuleVersion") ||
+	                          !o_json["ReliefRuleVersion"].is_number_unsigned() ||
+	                          o_json["ReliefRuleVersion"].get<uint>() < kReliefRuleVersion;
+
 	settings = o_json;
 	// Hand-edited configs may hold anything; keep the values inside the ranges the shaders expect
 	if (!std::isfinite(settings.DepthScale))
@@ -346,6 +363,10 @@ void ScreenSpaceDisplacementMapping::LoadSettings(json& o_json)
 	settings.ProfileAngle = std::clamp(settings.ProfileAngle, kMinProfileAngle, kMaxProfileAngle);
 	if (settings.SilhouetteTextureSource > kSilhouetteTextureEdge)
 		settings.SilhouetteTextureSource = kSilhouetteTextureMirrored;
+
+	if (legacyRelief)
+		settings.ReliefThreshold = defaults.ReliefThreshold;
+	settings.ReliefRuleVersion = kReliefRuleVersion;
 }
 
 namespace

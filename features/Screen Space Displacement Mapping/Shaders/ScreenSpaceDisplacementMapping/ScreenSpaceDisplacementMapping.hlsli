@@ -80,24 +80,25 @@ namespace ScreenSpaceDisplacementMapping
 		return (hasDisplacement && j.valid) ? clamp(depthOffset, -kMaxDepthOffset, kMaxDepthOffset) : 0.0;
 	}
 
-	// Width of the soft band above ReliefThreshold over which a point fades in, in prominence units
-	static const float kReliefGateSoftness = 0.1;
-
 	/**
 	 * Protrusion of the relief column above this pixel's polygon point, in game units (>= 0).
 	 *
-	 * Eligibility and height are separate. A point may protrude only if it stands out from the
-	 * surrounding relief: its normalized prominence over the local mean must pass ReliefThreshold. A height
-	 * map that is uniform or sits high everywhere (bark, plaster) has no prominence and protrudes nowhere.
-	 * An eligible point protrudes by its height above the lower of the mesh plane and the local mean: on
-	 * maps above the plane that is the height POM renders, and on maps authored below it (walls POM draws
-	 * entirely sunk) bricks still stand out by their height over the joints.
-	 * Written to Masks2.z for the silhouette scatter pass.
+	 * Eligibility and height are separate. A point may protrude only if its region stands out from the
+	 * surrounding relief by more than ReliefThreshold, measured in game units as the parallax draws it:
+	 * the region height (baseRelief.w, about 4x4 texels averaged, so a smooth stone face passes or fails as
+	 * a whole) minus the local mean, times the material's UV-unit height scale and the texture's world scale.
+	 * Because the measure is the relief the player sees, the decision does not depend on how a pack encodes
+	 * its height map (range, mid-level, contrast): a shallow bark map and a deep stone map that draw the same
+	 * depth get the same answer. A height map that is uniform or sits high everywhere has no relief and
+	 * protrudes nowhere. An eligible point protrudes by its height above the lower of the mesh plane and the
+	 * local mean, so bricks on maps POM draws entirely sunk still stand out by their height over the joints.
+	 * Written to Masks2.z for the silhouette scatter pass, or, while the Relief debug channel is shown
+	 * (ReliefDebug), the region relief itself so it can be read in game units.
 	 * Must be called from uniform control flow: it takes screen-space derivatives.
 	 *
 	 * @param worldPosition Camera-relative world position of the polygon (Lighting input.WorldPosition).
 	 * @param uvOriginal    Mesh UV before parallax.
-	 * @param baseRelief    GetParallaxCoords output: (height at uvOriginal, local mean height, UV-unit scale).
+	 * @param baseRelief    GetParallaxCoords output: (height at uvOriginal, local mean, UV-unit scale, region height).
 	 */
 	float GetParallaxProtrusion(float3 worldPosition, float2 uvOriginal, float4 baseRelief)
 	{
@@ -105,11 +106,12 @@ namespace ScreenSpaceDisplacementMapping
 
 		const float height = baseRelief.x;
 		const float reference = baseRelief.y;
-		// The gate uses the region height (baseRelief.w, about 4x4 texels averaged), so a smooth stone face
-		// passes or fails as a whole instead of at the texels its fine noise lifts over the threshold; the
-		// protrusion below still follows each texel, keeping the joints sharp and rough relief irregular
-		const float prominence = (baseRelief.w - reference) / max(1.0 - reference, 0.05);
-		const float eligible = saturate((prominence - SharedData::ssdmSettings.ReliefThreshold) / kReliefGateSoftness);
+		const float relief = (baseRelief.w - reference) * baseRelief.z * j.worldUnitsPerUV;
+		if (SharedData::ssdmSettings.ReliefDebug != 0)
+			return j.valid ? clamp(max(relief, 0.0), 0.0, kMaxDepthOffset) : 0.0;
+
+		const float threshold = SharedData::ssdmSettings.ReliefThreshold;
+		const float eligible = saturate((relief - threshold) / max(0.5 * threshold, 0.05));
 
 		const float floorHeight = min(0.5, reference);
 		const float protrusion = max(height - floorHeight, 0.0) * baseRelief.z * eligible * j.worldUnitsPerUV;

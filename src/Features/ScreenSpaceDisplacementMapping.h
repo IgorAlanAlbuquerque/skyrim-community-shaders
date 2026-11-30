@@ -105,20 +105,24 @@ struct ScreenSpaceDisplacementMapping : Feature
 	 */
 	bool silhouetteTargetsAllocated = false;
 
+	/** @brief Settings schema version. Bumped when a value's meaning or calibrated default changes so saved configs migrate once. */
+	static constexpr uint kReliefRuleVersion = 3;
+
 	struct Settings
 	{
-		bool EnableSSGIDepth = true;       // Feed the parallax depth to Screen Space GI
-		float DepthScale = 1.0f;           // Multiplier on the parallax depth offset as Screen Space GI sees it
-		float MaxDepthOffset = 32.0f;      // Clamp on the offset, in game units
-		bool EnableSilhouettes = true;     // Extend relief outlines; enabling it needs a restart if the game started with it off
-		float SilhouetteScale = 1.0f;      // Multiplier on the protrusion height
-		uint MaxSilhouettePixels = 16;     // Longest column walk, in pixels
-		float EdgeThresholdMin = 8.0f;     // Smallest depth jump, game units, that counts as an outline
-		float MaxDistance = 4096.0f;       // No silhouettes beyond this view depth, game units
-		float ReliefThreshold = 0.25f;     // How much a point's region must stand out from the local relief before it can extend an outline
-		uint ReliefNeighbourhood = 4;      // Extra mips for the local relief mean: 4 averages about 16x16 texels, each step doubles it
-		uint SilhouetteTextureSource = 0;  // Where extended relief takes its colour: 0 Mirrored, 1 Edge
-		float ProfileAngle = 40.0f;        // Degrees between line of sight and surface: full relief below half of it, none at or above it
+		bool EnableSSGIDepth = true;                  // Feed the parallax depth to Screen Space GI
+		float DepthScale = 1.0f;                      // Multiplier on the parallax depth offset as Screen Space GI sees it
+		float MaxDepthOffset = 32.0f;                 // Clamp on the offset, in game units
+		bool EnableSilhouettes = true;                // Extend relief outlines; enabling it needs a restart if the game started with it off
+		float SilhouetteScale = 1.0f;                 // Multiplier on the protrusion height
+		uint MaxSilhouettePixels = 64;                // Longest column walk, in pixels
+		float EdgeThresholdMin = 2.5f;                // Smallest depth jump, game units, that counts as an outline
+		float MaxDistance = 4096.0f;                  // No silhouettes beyond this view depth, game units
+		float ReliefThreshold = 0.25f;                // Game units a region must stand out from its local mean before it can extend an outline
+		uint ReliefNeighbourhood = 5;                 // Extra mips for the local relief mean: 5 averages about 32x32 texels, each step doubles it
+		uint SilhouetteTextureSource = 1;             // Where extended relief takes its colour: 0 Mirrored, 1 Edge
+		float ProfileAngle = 45.0f;                   // Degrees between line of sight and surface: full relief below half of it, none at or above it
+		uint ReliefRuleVersion = kReliefRuleVersion;  // Schema version of the saved settings; drives the one-time migration in LoadSettings
 	} settings;
 
 	/** @brief Mirrors SharedData::SSDMSettings in SharedData.hlsli (FeatureData, b6); order matters. */
@@ -127,7 +131,7 @@ struct ScreenSpaceDisplacementMapping : Feature
 		float ReliefThreshold;
 		float ReliefReferenceMipBias;
 		uint SilhouettesEnabled;
-		float pad0;
+		uint ReliefDebug;  // 1 while the Debug section shows the Relief channel: Masks2.z then holds region relief
 	};
 	STATIC_ASSERT_ALIGNAS_16(CommonBufferData);
 
@@ -153,7 +157,7 @@ struct ScreenSpaceDisplacementMapping : Feature
 	static constexpr float kMinMaxDistance = 512.0f;
 	static constexpr float kMaxMaxDistance = 16384.0f;
 	static constexpr float kMinReliefThreshold = 0.0f;
-	static constexpr float kMaxReliefThreshold = 0.95f;
+	static constexpr float kMaxReliefThreshold = 8.0f;  // game units
 	static constexpr uint kMinReliefNeighbourhood = 1;
 	static constexpr uint kMaxReliefNeighbourhood = 8;
 	static constexpr float kMinProfileAngle = 10.0f;
@@ -202,13 +206,14 @@ private:
 	struct alignas(16) DebugViewCB
 	{
 		float VisualRange;
-		uint Mode;      // 0 depth offset, 1 protrusion, 2 silhouette coverage, 3 profile weight
-		float pad0[2];  // coverage reads MaxSilhouettePixels from SilhouetteCB
+		uint Mode;              // 0 depth offset, 1 protrusion, 2 silhouette coverage, 3 profile weight, 4 relief
+		float ReliefThreshold;  // mode 4: game units above which a region is marked green
+		float pad0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(DebugViewCB);
 
 	bool showDebugView = false;
-	int debugChannel = 0;  // 0 depth offset (Masks2.y), 1 protrusion (Masks2.z)
+	int debugChannel = 0;  // 0 depth offset (Masks2.y), 1 protrusion (Masks2.z), 2 profile, 3 relief
 	bool showSilhouetteCoverage = false;
 	float debugVisualRange = 8.0f;  // Game units shown at full brightness
 	float debugViewScale = 0.3f;

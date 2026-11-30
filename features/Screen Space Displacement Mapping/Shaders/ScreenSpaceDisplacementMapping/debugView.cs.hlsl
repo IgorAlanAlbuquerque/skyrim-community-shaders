@@ -8,6 +8,8 @@
 //   protrusion shown dimly underneath for context.
 // Mode 3, profile weight (SSDMSilhouette::ProfileWeight, the scatter's rule): white where relief may extend
 //   an outline fully, fading to black where the surface faces the camera; dimmed where there is no relief.
+// Mode 4, region relief (Masks2.z while ReliefDebug is set): yellow brightness = relief / VisualRange, in
+//   game units; green where it reaches ReliefThreshold, so the pack-independent decision can be read.
 
 #include "ScreenSpaceDisplacementMapping/silhouetteCommon.hlsli"
 
@@ -21,7 +23,8 @@ cbuffer DebugViewCB : register(b1)
 {
 	float VisualRange;  // game units mapped to full brightness
 	uint Mode;
-	float2 pad0;  // MaxSilhouettePixels for mode 2 comes from SilhouetteCB
+	float ReliefThreshold;  // mode 4: game units above which a region is marked green
+	float pad0;             // MaxSilhouettePixels for mode 2 comes from SilhouetteCB
 };
 
 [numthreads(8, 8, 1)] void main(uint2 dispatchID : SV_DispatchThreadID) {
@@ -52,6 +55,10 @@ cbuffer DebugViewCB : register(b1)
 				weight = SSDMSilhouette::ProfileWeight(normal, position);
 		}
 		color = weight * (masks2.z > 0.0 ? 1.0 : 0.25);
+	} else if (Mode == 4) {
+		const float relief = masks2.z;  // region relief in game units, written by GetParallaxProtrusion while ReliefDebug is set
+		const float intensity = saturate(relief / range);
+		color = (relief >= ReliefThreshold && relief > 0.0) ? float3(0.0, lerp(0.35, 1.0, intensity), 0.0) : float3(intensity, intensity, 0.0);
 	} else {
 		color = float3(0.0, 0.25 * saturate(masks2.z / range), 0.0);
 		const uint claim = SilhouetteClaims[dispatchID];

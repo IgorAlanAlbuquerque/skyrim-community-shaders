@@ -511,10 +511,10 @@ namespace SharedData
 	// Screen Space Displacement Mapping silhouette relief rule; must match ScreenSpaceDisplacementMapping::CommonBufferData
 	struct SSDMSettings
 	{
-		float ReliefThreshold;         // normalized prominence a point needs before it can extend an outline
+		float ReliefThreshold;         // game units a region must stand out from its local mean before it can extend an outline
 		float ReliefReferenceMipBias;  // extra mips for the local reference height
 		uint SilhouettesEnabled;       // gates the reference taps in the material pass
-		float pad0;
+		uint ReliefDebug;              // 1 while SSDM's Debug section shows the Relief channel: Masks2.z then holds the region relief instead of the protrusion
 	};
 
 	struct PhysSkyData
