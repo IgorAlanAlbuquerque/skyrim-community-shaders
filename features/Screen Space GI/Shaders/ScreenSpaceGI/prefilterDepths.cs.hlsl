@@ -16,6 +16,8 @@
 #include "ScreenSpaceGI/common.hlsli"
 
 Texture2D<float> srcNDCDepth : register(t0);
+// Masks2: .y = Screen Space Displacement Mapping parallax depth offset (game units); read only while SSDMDepthScale > 0
+Texture2D<float2> srcSSDMDepthOffset : register(t1);
 
 RWTexture2D<float> outDepth0 : register(u0);
 RWTexture2D<float> outDepth1 : register(u1);
@@ -56,6 +58,17 @@ groupshared float g_scratchDepths[8][8];
 	float depth1 = ClampDepth(depths4.z);
 	float depth2 = ClampDepth(depths4.x);
 	float depth3 = ClampDepth(depths4.y);
+
+	// Move parallax-mapped pixels onto the relief they show, so AO and GI see it instead of the polygon
+	[branch] if (SSDMDepthScale > 0.0)
+	{
+		float4 offsets4 = srcSSDMDepthOffset.GatherGreen(samplerPointClamp, uv * frameScale);
+		offsets4 = clamp(offsets4 * SSDMDepthScale, -SSDMMaxDepthOffset, SSDMMaxDepthOffset);
+		depth0 = max(depth0 + offsets4.w, 0.0);
+		depth1 = max(depth1 + offsets4.z, 0.0);
+		depth2 = max(depth2 + offsets4.x, 0.0);
+		depth3 = max(depth3 + offsets4.y, 0.0);
+	}
 	outDepth0[pixCoord + uint2(0, 0)] = depth0;
 	outDepth0[pixCoord + uint2(1, 0)] = depth1;
 	outDepth0[pixCoord + uint2(0, 1)] = depth2;

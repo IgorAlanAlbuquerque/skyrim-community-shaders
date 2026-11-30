@@ -111,8 +111,8 @@ public:
 		float2 TexDim;
 		float2 RcpTexDim;  //
 		float2 FrameDim;
-		float2 RcpFrameDim;  //
-		float pad0;
+		float2 RcpFrameDim;    //
+		float SSDMDepthScale;  // > 0 adds Screen Space Displacement Mapping's parallax depth offset to the working depth
 
 		uint NumSlices;
 		uint NumSteps;
@@ -128,7 +128,7 @@ public:
 		float GISaturation;  //
 		float GIDistanceCompensation;
 		float GICompensationMaxDist;
-		float pad1;
+		float SSDMMaxDepthOffset;  // Clamp for that offset, in game units
 
 		float AOPower;  //
 		float GIStrength;

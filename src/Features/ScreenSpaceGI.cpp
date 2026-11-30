@@ -5,6 +5,7 @@
 #include "../I18n/I18n.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Deferred.h"
+#include "Features/ScreenSpaceDisplacementMapping.h"
 #include "State.h"
 #include "Util.h"
 #include "Utils/DebugSection.h"
@@ -736,6 +737,12 @@ void ScreenSpaceGI::UpdateSB()
 		data.MaxAccumFrames = settings.MaxAccumFrames;
 		data.BlurRadius = settings.BlurRadius;
 		data.DistanceNormalisation = settings.DistanceNormalisation;
+
+		// 0 keeps the prefilter on the raw scene depth and leaves Masks2 unbound
+		const auto& ssdm = globals::features::screenSpaceDisplacementMapping;
+		const bool useSSDMDepth = ssdm.IsSSGIDepthActive();
+		data.SSDMDepthScale = useSSDMDepth ? ssdm.settings.DepthScale : 0.0f;
+		data.SSDMMaxDepthOffset = ssdm.settings.MaxDepthOffset;
 	}
 
 	ssgiCB->Update(data);
@@ -822,6 +829,9 @@ void ScreenSpaceGI::DrawSSGI()
 		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Depths");
 
 		srvs.at(0) = Util::GetCurrentSceneDepthSRV();
+		// Parallax depth offset for the prefilter; only read when UpdateSB enabled it
+		if (globals::features::screenSpaceDisplacementMapping.IsSSGIDepthActive())
+			srvs.at(1) = rts[MASKS2].SRV;
 		for (int i = 0; i < 5; ++i)
 			uavs.at(i) = uavWorkingDepth[i].get();
 
