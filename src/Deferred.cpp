@@ -14,6 +14,7 @@
 #include "Features/ExponentialHeightFog.h"
 #include "Features/IBL.h"
 #include "Features/PhysicalSky.h"
+#include "Features/ScreenSpaceDisplacementMapping.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/Skylighting.h"
 #include "Features/SubsurfaceScattering.h"
@@ -144,8 +145,16 @@ void Deferred::SetupResources()
 		SetupRenderTarget(NORMALROUGHNESS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R10G10B10A2_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::NormalRoughness");
 		// Masks
 		SetupRenderTarget(MASKS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Masks");
-		// Masks2 (vertexAO; fp16 to allow blending)
-		SetupRenderTarget(MASKS2, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Masks2");
+		// Masks2: .x = 1 - vertexAO; Screen Space Displacement Mapping adds signed float channels for its
+		// parallax depth offset (.y) and, when silhouettes are on at startup, the relief protrusion (.z).
+		// Without silhouettes the target stays 2-channel so they cost nothing; enabling them needs a restart.
+		auto& ssdm = globals::features::screenSpaceDisplacementMapping;
+		DXGI_FORMAT masks2Format = DXGI_FORMAT_R16_UNORM;
+		if (ssdm.loaded) {
+			ssdm.silhouetteTargetsAllocated = ssdm.settings.EnableSilhouettes;
+			masks2Format = ssdm.silhouetteTargetsAllocated ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
+		}
+		SetupRenderTarget(MASKS2, texDesc, srvDesc, rtvDesc, uavDesc, masks2Format, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Masks2");
 
 		// TAA water history buffers need RGBA16: alpha stores premultiplied coverage for ISWaterBlend
 		SetupRenderTarget(RE::RENDER_TARGETS::kWATER_1, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Water1");
@@ -448,6 +457,12 @@ void Deferred::DeferredPasses()
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
 
+	// Relief silhouettes read the lit opaque frame and must run before transparents and TAA reproject it.
+	// The debug view (a no-op unless enabled in its Debug section) follows, once the claims are complete.
+	auto& ssdm = globals::features::screenSpaceDisplacementMapping;
+	ssdm.DrawSilhouettes();
+	ssdm.DrawDebugView();
+
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
 
@@ -720,6 +735,10 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 		if (globals::features::screenSpaceGI.loaded)
 			defines.push_back({ "SSGI", nullptr });
 
+		// Masks2 is R16G16_FLOAT instead of R16_UNORM while it carries the parallax depth offset
+		if (globals::features::screenSpaceDisplacementMapping.loaded)
+			defines.push_back({ "SCREEN_SPACE_DISPLACEMENT_MAPPING", nullptr });
+
 		if (globals::features::ibl.loaded)
 			defines.push_back({ "IBL", nullptr });
 
@@ -749,6 +768,10 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 		if (globals::features::screenSpaceGI.loaded)
 			defines.push_back({ "SSGI", nullptr });
+
+		// Masks2 is R16G16_FLOAT instead of R16_UNORM while it carries the parallax depth offset
+		if (globals::features::screenSpaceDisplacementMapping.loaded)
+			defines.push_back({ "SCREEN_SPACE_DISPLACEMENT_MAPPING", nullptr });
 
 		if (globals::features::ibl.loaded)
 			defines.push_back({ "IBL", nullptr });

@@ -6,16 +6,33 @@
 #	error EM_PARALLAX_CUSTOM_HEIGHT has no landscape path
 #endif
 
+// signedHeightUV: height of the visible heightfield point above (+) or below (-) the mesh plane, in
+// texture UV units, faded out with the far blend exactly like the returned UV shift. 0 when no march ran.
+// baseRelief: for Screen Space Displacement Mapping's silhouettes, the normalized height of the texel under
+// the unshifted coords (x), its local mean from a coarser mip (y), the UV-unit scale
+// maxHeight * (1 - far blend) (z) and the height averaged over a small region around it (w), which decides
+// whether the point belongs to raised relief. Only filled while SSDM silhouettes are active; 0 otherwise.
+// Without Screen Space Displacement Mapping the output keeps its narrower type, because the wider one
+// changes the compiled code of every permutation even though nothing reads it there.
+#if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
+#	define EM_BASE_RELIEF float4
+#else
+#	define EM_BASE_RELIEF float3
+#endif
 #if defined(LANDSCAPE)
 float2 GetParallaxCoords(PS_INPUT input, float distance, float2 coords, float mipLevels[6], float maxTexDim, float3 viewDir, float3x3 tbn, float noise, DisplacementParams params[6],
 	StochasticOffsets sharedOffset,
 	out float2 surfaceHeight,
+	out float signedHeightUV,
+	out EM_BASE_RELIEF baseRelief,
 	out float weights[6])
 #else
-float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 viewDir, float3x3 tbn, float noise, Texture2D<float4> tex, SamplerState texSampler, uint channel, DisplacementParams params, bool applyMeshTV, StochasticOffsets meshOffset, out float2 surfaceHeight)
+float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 viewDir, float3x3 tbn, float noise, Texture2D<float4> tex, SamplerState texSampler, uint channel, DisplacementParams params, bool applyMeshTV, StochasticOffsets meshOffset, out float2 surfaceHeight, out float signedHeightUV, out EM_BASE_RELIEF baseRelief)
 #endif
 {
 	surfaceHeight = float2(0.5, 0.0);
+	signedHeightUV = 0.0;
+	baseRelief = 0.0;
 #if defined(LANDSCAPE)
 	maxTexDim = maxTexDim;
 #endif
@@ -189,9 +206,79 @@ float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 v
 		else
 #endif
 			nearBlendToFar *= nearBlendToFar;
+		// offset = maxHeight * (parallaxAmount - 0.5): the march starts half a maxHeight above the mesh plane
 		float offset = (1.0 - parallaxAmount) * -maxHeight + minHeight;
 		surfaceHeight = float2(saturate(parallaxAmount), contactRefinement ? (1.0 - nearBlendToFar) * smoothstep(0.0, 0.01, scale) : 0.0);
+		signedHeightUV = offset * (1.0 - nearBlendToFar);
 		resultCoords = lerp(viewDirTS.xy * offset + coords.xy, coords, nearBlendToFar);
+
+#if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
+		// Height of the texel under the unshifted coords, its local mean (the same height a few mips
+		// coarser) and its region height (about 4x4 texels averaged, always finer than the mean), normalized
+		// like the march's taps. Silhouettes measure relief against that mean, so a height map that sits high
+		// everywhere (bark, plaster) does not read as raised; the region height makes that decision once per
+		// stone face instead of per noisy texel.
+		[branch] if (SharedData::ssdmSettings.SilhouettesEnabled)
+		{
+			const float refMipBias = SharedData::ssdmSettings.ReliefReferenceMipBias;
+			const float regionMipBias = min(2.0, max(refMipBias - 1.0, 0.0));
+#	if defined(LANDSCAPE)
+			float baseWeights[6];
+			float refWeights[6];
+			float regionWeights[6];
+			float refMipLevels[6];
+			float regionMipLevels[6];
+			[unroll] for (uint layer = 0; layer < 6; layer++)
+			{
+				baseWeights[layer] = 0.0;
+				refWeights[layer] = 0.0;
+				regionWeights[layer] = 0.0;
+				refMipLevels[layer] = mipLevels[layer] + refMipBias;
+				regionMipLevels[layer] = mipLevels[layer] + regionMipBias;
+			}
+			float baseHeight = GetTerrainHeight(noise, input, coords, mipLevels, params, blendFactor, w1, w2, sharedOffset, baseWeights);
+			float refHeight = GetTerrainHeight(noise, input, coords, refMipLevels, params, blendFactor, w1, w2, sharedOffset, refWeights);
+			float regionHeight = GetTerrainHeight(noise, input, coords, regionMipLevels, params, blendFactor, w1, w2, sharedOffset, regionWeights);
+#		if defined(TRUE_PBR)
+			baseHeight = baseHeight * scalercp + 0.5;
+			refHeight = refHeight * scalercp + 0.5;
+			regionHeight = regionHeight * scalercp + 0.5;
+#		else
+			baseHeight += 0.5;
+			refHeight += 0.5;
+			regionHeight += 0.5;
+#		endif
+#	else
+#		if defined(EM_PARALLAX_CUSTOM_HEIGHT)
+			float baseHeight = EMParallaxCustomHeight(coords, mipLevel);
+			float refHeight = EMParallaxCustomHeight(coords, mipLevel + refMipBias);
+			float regionHeight = EMParallaxCustomHeight(coords, mipLevel + regionMipBias);
+#		else
+			float baseHeight;
+			float refHeight;
+			float regionHeight;
+#			if defined(TERRAIN_VARIATION)
+			[branch] if (applyMeshTV)
+			{
+				baseHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel, channel, meshOffset);
+				refHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel + refMipBias, channel, meshOffset);
+				regionHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel + regionMipBias, channel, meshOffset);
+			}
+			else
+#			endif
+			{
+				baseHeight = tex.SampleLevel(texSampler, coords, mipLevel)[channel];
+				refHeight = tex.SampleLevel(texSampler, coords, mipLevel + refMipBias)[channel];
+				regionHeight = tex.SampleLevel(texSampler, coords, mipLevel + regionMipBias)[channel];
+			}
+#		endif
+			baseHeight = AdjustDisplacementNormalized(baseHeight, params);
+			refHeight = AdjustDisplacementNormalized(refHeight, params);
+			regionHeight = AdjustDisplacementNormalized(regionHeight, params);
+#	endif
+			baseRelief = float4(baseHeight, refHeight, maxHeight * (1.0 - nearBlendToFar), regionHeight);
+		}
+#endif
 	} else {
 #if defined(LANDSCAPE)
 		weights[0] = input.LandBlendWeights1.x;

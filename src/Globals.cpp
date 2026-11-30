@@ -30,6 +30,7 @@
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
 #include "Features/RenderDoc.h"
+#include "Features/ScreenSpaceDisplacementMapping.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
@@ -84,6 +85,7 @@ namespace globals
 		PhysicalSky physicalSky{};
 		ProceduralSun proceduralSun{};
 		RainRefraction rainRefraction{};
+		ScreenSpaceDisplacementMapping screenSpaceDisplacementMapping{};
 		ScreenSpaceGI screenSpaceGI{};
 		ScreenSpaceShadows screenSpaceShadows{};
 		Skylighting skylighting{};

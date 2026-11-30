@@ -1,0 +1,532 @@
+#include "ScreenSpaceDisplacementMapping.h"
+
+#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Deferred.h"
+#include "Features/ExtendedMaterials.h"
+#include "Features/ScreenSpaceGI.h"
+#include "Globals.h"
+#include "I18n/I18n.h"
+#include "Menu.h"
+#include "Menu/ThemeManager.h"
+#include "Profiler.h"
+#include "State.h"
+#include "Utils/D3D.h"
+#include "Utils/DebugSection.h"
+#include "Utils/Game.h"
+#include "Utils/UI.h"
+
+#include <numbers>
+
+#define I18N_KEY_PREFIX "feature.screen_space_displacement_mapping."
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	ScreenSpaceDisplacementMapping::Settings,
+	EnableSSGIDepth,
+	DepthScale,
+	MaxDepthOffset,
+	EnableSilhouettes,
+	SilhouetteScale,
+	MaxSilhouettePixels,
+	EdgeThresholdMin,
+	MaxDistance,
+	ReliefThreshold,
+	ReliefNeighbourhood,
+	SilhouetteTextureSource,
+	ProfileAngle)
+
+namespace
+{
+	// Fixed silhouette tuning (data-model.md §5): the edge test scales with the protrusion so tall relief
+	// cannot claim pixels of its own surface, and the bias keeps a column from claiming pixels it merely touches.
+	constexpr float kEdgeThresholdScale = 2.0f;
+	constexpr float kSilhouetteDepthBias = 1.0f;
+	constexpr float kFadeRangeFraction = 0.25f;
+	constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+}
+
+ScreenSpaceDisplacementMapping::CommonBufferData ScreenSpaceDisplacementMapping::GetCommonBufferData() const
+{
+	CommonBufferData data{};
+	if (loaded) {
+		data.ReliefThreshold = settings.ReliefThreshold;
+		data.ReliefReferenceMipBias = static_cast<float>(settings.ReliefNeighbourhood);
+		data.SilhouettesEnabled = (silhouetteTargetsAllocated && settings.EnableSilhouettes && settings.SilhouetteScale > 0.0f) ? 1u : 0u;
+	}
+	return data;
+}
+
+bool ScreenSpaceDisplacementMapping::IsSilhouetteActive() const
+{
+	return loaded &&
+	       silhouetteTargetsAllocated &&
+	       settings.EnableSilhouettes &&
+	       settings.SilhouetteScale > 0.0f &&
+	       globals::features::extendedMaterials.loaded &&
+	       !silhouetteShaderFailed;
+}
+
+bool ScreenSpaceDisplacementMapping::IsSSGIDepthActive() const
+{
+	return loaded &&
+	       settings.EnableSSGIDepth &&
+	       settings.DepthScale > 0.0f &&
+	       globals::features::extendedMaterials.loaded &&
+	       globals::features::screenSpaceGI.loaded;
+}
+
+void ScreenSpaceDisplacementMapping::DrawSettings()
+{
+	if (!globals::features::extendedMaterials.loaded)
+		Util::Text::WrappedWarning("%s", T(TKEY("requires_extended_materials"), "Requires Extended Materials: the depth comes from its parallax."));
+	if (!globals::features::screenSpaceGI.loaded)
+		Util::Text::WrappedWarning("%s", T(TKEY("requires_ssgi"), "Requires Screen Space GI, which is currently the only effect that reads the parallax depth."));
+
+	ImGui::Checkbox(T(TKEY("enable_ssgi_depth"), "Apply to Screen Space GI"), &settings.EnableSSGIDepth);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_ssgi_depth_tooltip"),
+							  "Screen Space GI computes ambient occlusion and indirect lighting on the depth of the parallax relief "
+							  "instead of the flat polygon, so crevices between bricks and stones are occluded."));
+	}
+
+	{
+		auto _ = Util::DisableGuard(!settings.EnableSSGIDepth);
+
+		ImGui::SliderFloat(T(TKEY("depth_scale"), "Depth Scale"), &settings.DepthScale, kMinDepthScale, kMaxDepthScale, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("depth_scale_tooltip"),
+								  "How deep the relief looks to screen-space effects. 1 matches the parallax as rendered; "
+								  "0 turns the effect off."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("max_depth_offset"), "Max Depth Offset"), &settings.MaxDepthOffset, kMinMaxDepthOffset, kMaxMaxDepthOffset, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("max_depth_offset_tooltip"),
+								  "Largest distance, in game units, a pixel may move in front of or behind its polygon. "
+								  "Guards against extreme parallax height scales."));
+		}
+	}
+
+	ImGui::SeparatorText(T(TKEY("silhouettes"), "Silhouettes"));
+
+	ImGui::Checkbox(T(TKEY("enable_silhouettes"), "Enable Silhouettes"), &settings.EnableSilhouettes);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_silhouettes_tooltip"),
+							  "Extends the outlines of parallax-mapped surfaces with their relief: bricks and stones stand out past "
+							  "an edge while the joints between them stay recessed. Enabling it needs a restart if the game was "
+							  "started with it off."));
+	}
+
+	{
+		auto _ = Util::DisableGuard(!settings.EnableSilhouettes);
+
+		ImGui::SliderFloat(T(TKEY("silhouette_scale"), "Silhouette Strength"), &settings.SilhouetteScale, kMinSilhouetteScale, kMaxSilhouetteScale, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("silhouette_scale_tooltip"),
+								  "How far the relief stands out past an outline. 1 matches the parallax height; 0 keeps the outline straight."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("relief_threshold"), "Relief Threshold"), &settings.ReliefThreshold, kMinReliefThreshold, kMaxReliefThreshold, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("relief_threshold_tooltip"),
+								  "How much a point must stand out from the relief around it before it can extend an outline. "
+								  "Raise it if smooth objects such as tree trunks grow a fringe; lower it if walls lose their notches."));
+		}
+
+		uint minNeighbourhood = kMinReliefNeighbourhood;
+		uint maxNeighbourhood = kMaxReliefNeighbourhood;
+		ImGui::SliderScalar(T(TKEY("relief_neighbourhood"), "Relief Neighbourhood"), ImGuiDataType_U32, &settings.ReliefNeighbourhood, &minNeighbourhood, &maxNeighbourhood, "%u", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("relief_neighbourhood_tooltip"),
+								  "Size of the area a point is compared with, each step doubling it. Raise it if large flat bricks only extend "
+								  "near their joints; lower it if smooth objects such as tree trunks start to fringe."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("profile_angle"), "Profile Angle"), &settings.ProfileAngle, kMinProfileAngle, kMaxProfileAngle, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("profile_angle_tooltip"),
+								  "Relief extends an outline only where you look along the surface. Below half this angle between your line of "
+								  "sight and the surface the effect is full; at this angle and above it is off. Lower it if thin structures such "
+								  "as roof tiles get longer; raise it if walls seen at an angle lose their relief."));
+		}
+
+		uint minPixels = kMinSilhouettePixels;
+		uint maxPixels = kMaxSilhouettePixels;
+		ImGui::SliderScalar(T(TKEY("max_silhouette_pixels"), "Max Silhouette Length"), ImGuiDataType_U32, &settings.MaxSilhouettePixels, &minPixels, &maxPixels, "%u px", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("max_silhouette_pixels_tooltip"),
+								  "Longest distance, in pixels, relief may extend past an outline. Higher values cost more on surfaces seen at grazing angles."));
+		}
+
+		const char* textureSources[] = { T(TKEY("silhouette_texture_mirrored"), "Mirrored"), T(TKEY("silhouette_texture_edge"), "Edge") };
+		int textureSource = static_cast<int>(std::min(settings.SilhouetteTextureSource, kSilhouetteTextureEdge));
+		if (ImGui::Combo(T(TKEY("silhouette_texture_source"), "Silhouette Texture"), &textureSource, textureSources, IM_ARRAYSIZE(textureSources)))
+			settings.SilhouetteTextureSource = static_cast<uint>(std::clamp(textureSource, 0, static_cast<int>(kSilhouetteTextureEdge)));
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("silhouette_texture_source_tooltip"),
+								  "Where extended relief takes its texture from. Mirrored continues the surface's own texture past the outline; "
+								  "Edge repeats the edge pixel (sharper only on flat-coloured surfaces)."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("edge_threshold_min"), "Outline Depth Gap"), &settings.EdgeThresholdMin, kMinEdgeThreshold, kMaxEdgeThreshold, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("edge_threshold_min_tooltip"),
+								  "Smallest depth jump, in game units, behind a surface that counts as an outline. Raise it if relief spills over adjoining floors or walls."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("max_distance"), "Max Distance"), &settings.MaxDistance, kMinMaxDistance, kMaxMaxDistance, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("max_distance_tooltip"),
+								  "Silhouettes fade out over the last quarter of this distance, in game units, and are off beyond it."));
+		}
+	}
+
+	if (settings.EnableSilhouettes && !silhouetteTargetsAllocated)
+		ImGui::TextColored(globals::menu->GetTheme().StatusPalette.RestartNeeded, "%s", T(TKEY("silhouettes_restart_to_enable"), "Requires restart to enable silhouettes."));
+	if (silhouetteShaderFailed)
+		Util::Text::WrappedError("%s", T(TKEY("silhouette_shader_failed"), "The silhouette shaders failed to compile; silhouettes are disabled. See the log."));
+}
+
+void ScreenSpaceDisplacementMapping::DrawDebugSection()
+{
+	// The visualisation has no scene-context meaning, so hide it while a Scene Manager replica borrows this panel
+	if (SceneWidgetInterceptor::IsArmed())
+		return;
+
+	Util::DebugSection section;
+	if (!section)
+		return;
+
+	section.Hint(T(TKEY("debug_hint"),
+		"Depth offset: red is closer than the polygon (raised relief), blue farther (recessed), black no parallax. "
+		"Protrusion: green, only relief that stands out enough from its surroundings to extend outlines (Relief Threshold). "
+		"Coverage: pixels silhouettes added to outlines, cyan where they continue the surface's texture, magenta where they repeat the edge pixel. "
+		"Profile: white where relief extends outlines fully, fading to black where the surface is seen face-on."));
+
+	ImGui::Checkbox(T(TKEY("show_depth_offset"), "Show Depth Offset"), &showDebugView);
+	const char* channels[] = { T(TKEY("debug_channel_depth_offset"), "Depth Offset"), T(TKEY("debug_channel_protrusion"), "Protrusion"),
+		T(TKEY("debug_channel_profile"), "Profile") };
+	ImGui::Combo(T(TKEY("debug_channel"), "Channel"), &debugChannel, channels, IM_ARRAYSIZE(channels));
+	ImGui::Checkbox(T(TKEY("show_silhouette_coverage"), "Show Silhouette Coverage"), &showSilhouetteCoverage);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("show_silhouette_coverage_tooltip"), "Overrides the channel while silhouettes are running this frame."));
+	}
+	ImGui::SliderFloat(T(TKEY("visual_range"), "Visual Range"), &debugVisualRange, 0.5f, 64.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("visual_range_tooltip"), "Offset, in game units, shown at full brightness."));
+	}
+	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugViewScale, 0.1f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+	if (debugViewShaderFailed)
+		Util::Text::WrappedError("%s", T(TKEY("debug_shader_failed"), "The debug view shader failed to compile; see the log."));
+
+	if (showDebugView || showSilhouetteCoverage)
+		BUFFER_VIEWER_NODE(texDebugView, debugViewScale)
+}
+
+#undef I18N_KEY_PREFIX
+
+void ScreenSpaceDisplacementMapping::ClearShaderCache()
+{
+	debugViewCS = nullptr;
+	debugViewShaderFailed = false;
+	silhouetteScatterCS = nullptr;
+	silhouetteResolveCS = nullptr;
+	silhouetteShaderFailed = false;
+}
+
+void ScreenSpaceDisplacementMapping::DrawDebugView()
+{
+	if (!(showDebugView || showSilhouetteCoverage) || !loaded || debugViewShaderFailed)
+		return;
+
+	// Coverage needs this frame's claims and profile needs this frame's silhouette constants, which exist
+	// only while the silhouette passes run; without them the profile channel falls back to protrusion
+	const bool silhouetteData = IsSilhouetteActive() && texSilhouette && silhouetteCB;
+	const bool coverage = showSilhouetteCoverage && silhouetteData;
+	const uint mode = coverage ? 2u : (debugChannel == 2 ? (silhouetteData ? 3u : 1u) : static_cast<uint>(std::clamp(debugChannel, 0, 1)));
+	const bool silhouetteBindings = mode >= 2;
+
+	auto renderer = globals::game::renderer;
+	auto context = globals::d3d::context;
+	const auto& masks2 = renderer->GetRuntimeData().renderTargets[MASKS2];
+	if (!masks2.SRV || !masks2.texture)
+		return;
+
+	D3D11_TEXTURE2D_DESC masks2Desc;
+	masks2.texture->GetDesc(&masks2Desc);
+
+	if (!texDebugView || texDebugView->desc.Width != masks2Desc.Width || texDebugView->desc.Height != masks2Desc.Height) {
+		D3D11_TEXTURE2D_DESC texDesc = {
+			.Width = masks2Desc.Width,
+			.Height = masks2Desc.Height,
+			.MipLevels = 1,
+			.ArraySize = 1,
+			.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+			.SampleDesc = { 1, 0 },
+			.Usage = D3D11_USAGE_DEFAULT,
+			.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+			.CPUAccessFlags = 0,
+			.MiscFlags = 0
+		};
+		texDebugView = eastl::make_unique<Texture2D>(texDesc, "SSDM::DebugView");
+		texDebugView->CreateSRV({ .Format = texDesc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 } });
+		texDebugView->CreateUAV({ .Format = texDesc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = { .MipSlice = 0 } });
+	}
+
+	if (!debugViewCB)
+		debugViewCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<DebugViewCB>(), "SSDM::DebugViewCB");
+
+	if (!debugViewCS) {
+		debugViewCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
+			Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\debugView.cs.hlsl", {}, "cs_5_0")));
+		if (!debugViewCS) {
+			debugViewShaderFailed = true;
+			logger::error("[SSDM] Failed to compile debugView.cs.hlsl");
+			return;
+		}
+	}
+
+	debugViewCB->Update(DebugViewCB{ .VisualRange = debugVisualRange, .Mode = mode, .pad0 = { 0.0f, 0.0f } });
+
+	// Coverage applies the resolve's colour-source rule and profile the scatter's weight, so both need the
+	// depth and the silhouette constants; silhouetteCB still holds this frame's values because
+	// DrawSilhouettes runs first
+	ID3D11ShaderResourceView* srvs[3] = { masks2.SRV, coverage ? texSilhouette->srv.get() : nullptr, silhouetteBindings ? Util::GetCurrentSceneDepthSRV() : nullptr };
+	ID3D11UnorderedAccessView* uav = texDebugView->uav.get();
+	ID3D11Buffer* cbs[2] = { silhouetteBindings ? silhouetteCB->CB() : nullptr, debugViewCB->CB() };
+	ID3D11Buffer* sharedData = silhouetteBindings ? globals::state->sharedDataCB->CB() : nullptr;
+	ID3D11Buffer* perFrame = silhouetteBindings ? *globals::game::perFrame : nullptr;
+	context->CSSetShaderResources(0, 3, srvs);
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->CSSetConstantBuffers(0, 2, cbs);
+	context->CSSetConstantBuffers(5, 1, &sharedData);
+	context->CSSetConstantBuffers(12, 1, &perFrame);
+	context->CSSetShader(debugViewCS.get(), nullptr, 0);
+	context->Dispatch((masks2Desc.Width + 7) / 8, (masks2Desc.Height + 7) / 8, 1);
+
+	ID3D11ShaderResourceView* nullSrvs[3] = { nullptr, nullptr, nullptr };
+	ID3D11UnorderedAccessView* nullUav = nullptr;
+	ID3D11Buffer* nullCbs[2] = { nullptr, nullptr };
+	context->CSSetShaderResources(0, 3, nullSrvs);
+	context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+	context->CSSetConstantBuffers(0, 2, nullCbs);
+	context->CSSetConstantBuffers(5, 1, nullCbs);
+	context->CSSetConstantBuffers(12, 1, nullCbs);
+	context->CSSetShader(nullptr, nullptr, 0);
+}
+
+void ScreenSpaceDisplacementMapping::LoadSettings(json& o_json)
+{
+	settings = o_json;
+	// Hand-edited configs may hold anything; keep the values inside the ranges the shaders expect
+	if (!std::isfinite(settings.DepthScale))
+		settings.DepthScale = Settings{}.DepthScale;
+	if (!std::isfinite(settings.MaxDepthOffset))
+		settings.MaxDepthOffset = Settings{}.MaxDepthOffset;
+	settings.DepthScale = std::clamp(settings.DepthScale, kMinDepthScale, kMaxDepthScale);
+	settings.MaxDepthOffset = std::clamp(settings.MaxDepthOffset, kMinMaxDepthOffset, kMaxMaxDepthOffset);
+
+	const Settings defaults{};
+	if (!std::isfinite(settings.SilhouetteScale))
+		settings.SilhouetteScale = defaults.SilhouetteScale;
+	if (!std::isfinite(settings.EdgeThresholdMin))
+		settings.EdgeThresholdMin = defaults.EdgeThresholdMin;
+	if (!std::isfinite(settings.MaxDistance))
+		settings.MaxDistance = defaults.MaxDistance;
+	if (!std::isfinite(settings.ReliefThreshold))
+		settings.ReliefThreshold = defaults.ReliefThreshold;
+	settings.ReliefThreshold = std::clamp(settings.ReliefThreshold, kMinReliefThreshold, kMaxReliefThreshold);
+	settings.ReliefNeighbourhood = std::clamp(settings.ReliefNeighbourhood, kMinReliefNeighbourhood, kMaxReliefNeighbourhood);
+	settings.SilhouetteScale = std::clamp(settings.SilhouetteScale, kMinSilhouetteScale, kMaxSilhouetteScale);
+	settings.MaxSilhouettePixels = std::clamp(settings.MaxSilhouettePixels, kMinSilhouettePixels, kMaxSilhouettePixels);
+	settings.EdgeThresholdMin = std::clamp(settings.EdgeThresholdMin, kMinEdgeThreshold, kMaxEdgeThreshold);
+	settings.MaxDistance = std::clamp(settings.MaxDistance, kMinMaxDistance, kMaxMaxDistance);
+	if (!std::isfinite(settings.ProfileAngle))
+		settings.ProfileAngle = defaults.ProfileAngle;
+	settings.ProfileAngle = std::clamp(settings.ProfileAngle, kMinProfileAngle, kMaxProfileAngle);
+	if (settings.SilhouetteTextureSource > kSilhouetteTextureEdge)
+		settings.SilhouetteTextureSource = kSilhouetteTextureMirrored;
+}
+
+namespace
+{
+	/** @brief Recreates an SRV-only copy of a render target when its size or format no longer matches. */
+	bool EnsureCopyOf(const RE::BSGraphics::RenderTargetData& source, eastl::unique_ptr<Texture2D>& copy, const char* name)
+	{
+		if (!source.texture || !source.SRV)
+			return false;
+
+		D3D11_TEXTURE2D_DESC sourceDesc;
+		source.texture->GetDesc(&sourceDesc);
+		if (copy && copy->desc.Width == sourceDesc.Width && copy->desc.Height == sourceDesc.Height && copy->desc.Format == sourceDesc.Format)
+			return true;
+
+		D3D11_TEXTURE2D_DESC copyDesc = sourceDesc;
+		copyDesc.Usage = D3D11_USAGE_DEFAULT;
+		copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		copyDesc.CPUAccessFlags = 0;
+		copyDesc.MiscFlags = 0;
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+		source.SRV->GetDesc(&srvDesc);
+		copy = eastl::make_unique<Texture2D>(copyDesc, name);
+		copy->CreateSRV(srvDesc);
+		return true;
+	}
+}
+
+bool ScreenSpaceDisplacementMapping::EnsureSilhouetteResources()
+{
+	auto& rts = globals::game::renderer->GetRuntimeData().renderTargets;
+	const auto& main = rts[globals::deferred->forwardRenderTargets[0]];
+	if (!EnsureCopyOf(main, texMainCopy, "SSDM::MainCopy") ||
+		!EnsureCopyOf(rts[RE::RENDER_TARGET::kMOTION_VECTOR], texMotionVectorsCopy, "SSDM::MotionVectorsCopy") ||
+		!EnsureCopyOf(rts[globals::deferred->forwardRenderTargets[2]], texNormalsCopy, "SSDM::NormalsCopy"))
+		return false;
+
+	D3D11_TEXTURE2D_DESC mainDesc;
+	main.texture->GetDesc(&mainDesc);
+	if (texSilhouette && texSilhouette->desc.Width == mainDesc.Width && texSilhouette->desc.Height == mainDesc.Height)
+		return true;
+
+	D3D11_TEXTURE2D_DESC claimDesc = {
+		.Width = mainDesc.Width,
+		.Height = mainDesc.Height,
+		.MipLevels = 1,
+		.ArraySize = 1,
+		.Format = DXGI_FORMAT_R32_UINT,
+		.SampleDesc = { 1, 0 },
+		.Usage = D3D11_USAGE_DEFAULT,
+		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+		.CPUAccessFlags = 0,
+		.MiscFlags = 0
+	};
+	texSilhouette = eastl::make_unique<Texture2D>(claimDesc, "SSDM::Silhouette");
+	texSilhouette->CreateSRV({ .Format = claimDesc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 } });
+	texSilhouette->CreateUAV({ .Format = claimDesc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = { .MipSlice = 0 } });
+
+	if (!silhouetteCB)
+		silhouetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SilhouetteCB>(), "SSDM::SilhouetteCB");
+	return true;
+}
+
+void ScreenSpaceDisplacementMapping::CompileSilhouetteShaders()
+{
+	silhouetteScatterCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
+		Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteScatter.cs.hlsl", {}, "cs_5_0")));
+	silhouetteResolveCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
+		Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteResolve.cs.hlsl", {}, "cs_5_0")));
+	if (!silhouetteScatterCS || !silhouetteResolveCS) {
+		silhouetteShaderFailed = true;
+		silhouetteScatterCS = nullptr;
+		silhouetteResolveCS = nullptr;
+		logger::error("[SSDM] Failed to compile the silhouette shaders; silhouettes are disabled");
+	}
+}
+
+void ScreenSpaceDisplacementMapping::DrawSilhouettes()
+{
+	if (!IsSilhouetteActive())
+		return;
+
+	if (!silhouetteScatterCS || !silhouetteResolveCS) {
+		CompileSilhouetteShaders();
+		if (silhouetteShaderFailed)
+			return;
+	}
+	if (!EnsureSilhouetteResources())
+		return;
+
+	ZoneScoped;
+	TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Silhouettes");
+
+	auto renderer = globals::game::renderer;
+	auto context = globals::d3d::context;
+	auto& rts = renderer->GetRuntimeData().renderTargets;
+	const auto& main = rts[globals::deferred->forwardRenderTargets[0]];
+	const auto& normals = rts[globals::deferred->forwardRenderTargets[2]];
+	const auto& motionVectors = rts[RE::RENDER_TARGET::kMOTION_VECTOR];
+	const auto& masks2 = rts[MASKS2];
+
+	silhouetteCB->Update(SilhouetteCB{
+		.SilhouetteScale = settings.SilhouetteScale,
+		.MaxSilhouettePixels = settings.MaxSilhouettePixels,
+		.EdgeThresholdMin = settings.EdgeThresholdMin,
+		.EdgeThresholdScale = kEdgeThresholdScale,
+		.DepthBias = kSilhouetteDepthBias,
+		.MaxDistance = settings.MaxDistance,
+		.FadeRange = settings.MaxDistance * kFadeRangeFraction,
+		.TextureSource = settings.SilhouetteTextureSource,
+		.ProfileSinFull = std::sin(settings.ProfileAngle * 0.5f * kDegToRad),
+		.ProfileSinZero = std::sin(settings.ProfileAngle * kDegToRad),
+		.pad1 = { 0.0f, 0.0f } });
+
+	const auto dispatchCount = Util::GetScreenDispatchCount(true);
+
+	ID3D11Buffer* cbs[1] = { silhouetteCB->CB() };
+	context->CSSetConstantBuffers(0, 1, cbs);
+	ID3D11Buffer* sharedData = globals::state->sharedDataCB->CB();
+	context->CSSetConstantBuffers(5, 1, &sharedData);
+	ID3D11Buffer* perFrame = *globals::game::perFrame;
+	context->CSSetConstantBuffers(12, 1, &perFrame);
+
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Copy");
+		globals::profiler->BeginPass("SSDM::Copy");
+		context->CopyResource(texMainCopy->resource.get(), main.texture);
+		context->CopyResource(texMotionVectorsCopy->resource.get(), motionVectors.texture);
+		context->CopyResource(texNormalsCopy->resource.get(), normals.texture);
+		const UINT emptyClaim[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		context->ClearUnorderedAccessViewUint(texSilhouette->uav.get(), emptyClaim);
+		globals::profiler->EndPass();
+	}
+
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Scatter");
+		ID3D11ShaderResourceView* srvs[2] = { Util::GetCurrentSceneDepthSRV(), masks2.SRV };
+		ID3D11UnorderedAccessView* uavs[1] = { texSilhouette->uav.get() };
+		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->CSSetShader(silhouetteScatterCS.get(), nullptr, 0);
+		globals::profiler->BeginPass("SSDM::Scatter");
+		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+		globals::profiler->EndPass();
+
+		// The resolve reads the claims through an SRV, so release the UAV first
+		ID3D11UnorderedAccessView* nullUav[1] = { nullptr };
+		context->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
+	}
+
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Resolve");
+		// Scene depth and Masks2 let the resolve check that the mirrored colour source lies on the column's surface
+		ID3D11ShaderResourceView* srvs[6] = { texSilhouette->srv.get(), texMainCopy->srv.get(), texMotionVectorsCopy->srv.get(), texNormalsCopy->srv.get(),
+			Util::GetCurrentSceneDepthSRV(), masks2.SRV };
+		ID3D11UnorderedAccessView* uavs[3] = { main.UAV, motionVectors.UAV, normals.UAV };
+		context->CSSetShaderResources(0, 6, srvs);
+		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+		context->CSSetShader(silhouetteResolveCS.get(), nullptr, 0);
+		globals::profiler->BeginPass("SSDM::Resolve");
+		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+		globals::profiler->EndPass();
+	}
+
+	ID3D11ShaderResourceView* nullSrvs[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
+	ID3D11Buffer* nullCbs[1] = { nullptr };
+	context->CSSetShaderResources(0, 6, nullSrvs);
+	context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+	context->CSSetConstantBuffers(0, 1, nullCbs);
+	context->CSSetConstantBuffers(5, 1, nullCbs);
+	context->CSSetConstantBuffers(12, 1, nullCbs);
+	context->CSSetShader(nullptr, nullptr, 0);
+}
+
+void ScreenSpaceDisplacementMapping::SaveSettings(json& o_json)
+{
+	o_json = settings;
+}
+
+void ScreenSpaceDisplacementMapping::RestoreDefaultSettings()
+{
+	settings = {};
+}

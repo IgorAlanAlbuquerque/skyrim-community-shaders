@@ -19,6 +19,7 @@ struct InteriorSun;
 struct PhysicalSky;
 struct ProceduralSun;
 struct RainRefraction;
+struct ScreenSpaceDisplacementMapping;
 struct ScreenSpaceGI;
 struct ScreenSpaceShadows;
 struct Skylighting;
@@ -117,6 +118,7 @@ namespace globals
 		extern PhysicalSky physicalSky;
 		extern ProceduralSun proceduralSun;
 		extern RainRefraction rainRefraction;
+		extern ScreenSpaceDisplacementMapping screenSpaceDisplacementMapping;
 		extern ScreenSpaceGI screenSpaceGI;
 		extern ScreenSpaceShadows screenSpaceShadows;
 		extern Skylighting skylighting;

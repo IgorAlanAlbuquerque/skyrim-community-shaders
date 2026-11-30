@@ -508,6 +508,15 @@ namespace SharedData
 		float3 pad;
 	};
 
+	// Screen Space Displacement Mapping silhouette relief rule; must match ScreenSpaceDisplacementMapping::CommonBufferData
+	struct SSDMSettings
+	{
+		float ReliefThreshold;         // normalized prominence a point needs before it can extend an outline
+		float ReliefReferenceMipBias;  // extra mips for the local reference height
+		uint SilhouettesEnabled;       // gates the reference taps in the material pass
+		float pad0;
+	};
+
 	struct PhysSkyData
 	{
 		// DYNAMIC
@@ -666,6 +675,7 @@ namespace SharedData
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		ProceduralSunSettings proceduralSunSettings;
 		ProceduralAuroraSettings proceduralAuroraSettings;
+		SSDMSettings ssdmSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

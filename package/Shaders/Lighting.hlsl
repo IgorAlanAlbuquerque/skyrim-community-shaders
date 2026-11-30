@@ -869,6 +869,10 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 #		include "ExtendedMaterials/ExtendedMaterials.hlsli"
 #	endif
 
+#	if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING) && defined(DEFERRED)
+#		include "ScreenSpaceDisplacementMapping/ScreenSpaceDisplacementMapping.hlsli"
+#	endif
+
 #	if defined(SCREEN_SPACE_SHADOWS)
 #		include "ScreenSpaceShadows/ScreenSpaceShadows.hlsli"
 #	endif
@@ -1195,6 +1199,12 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif  // LANDSCAPE
 	float sh0 = 0;
 	float2 parallaxSurfaceHeight = float2(0.5, 0.0);
+	float parallaxSignedHeightUV = 0.0;
+#	if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
+	float4 parallaxBaseRelief = 0.0;
+#	else
+	float3 parallaxBaseRelief = 0.0;  // Unused without SSDM; the narrower type keeps that bytecode unchanged
+#	endif
 
 #	if defined(EMAT)
 #		if defined(LANDSCAPE)
@@ -1264,7 +1274,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(PARALLAX) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
 	if (SharedData::extendedMaterialSettings.EnableParallax) {
 		mipLevel = ExtendedMaterials::GetMipLevel(uv, TexParallaxSampler);
-		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, viewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight);
+		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, viewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight, parallaxSignedHeightUV, parallaxBaseRelief);
 		if (SharedData::extendedMaterialSettings.EnableShadows && parallaxShadowQuality > 0.0) {
 			MESH_TV_HEIGHT(sh0, TexParallaxSampler, SampParallaxSampler, uv, mipLevel, 0);
 		}
@@ -1299,7 +1309,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			if (envMaskSample.w > kMaskEpsilon && envMaskSample.w < (1.0 - kMaskEpsilon)) {
 				complexMaterialParallax = true;
 				mipLevel = ExtendedMaterials::GetMipLevel(uv, TexEnvMaskSampler);
-				uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, viewDirection, tbnTr, screenNoise, TexEnvMaskSampler, SampTerrainParallaxSampler, 3, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight);
+				uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, viewDirection, tbnTr, screenNoise, TexEnvMaskSampler, SampTerrainParallaxSampler, 3, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight, parallaxSignedHeightUV, parallaxBaseRelief);
 				if (SharedData::extendedMaterialSettings.EnableShadows && parallaxShadowQuality > 0.0) {
 					MESH_TV_HEIGHT(sh0, TexEnvMaskSampler, SampEnvMaskSampler, uv, mipLevel, 3);
 				}
@@ -1348,7 +1358,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			displacementParams.HeightScale *= PBRParams1.y;
 		}
 		mipLevel = ExtendedMaterials::GetMipLevel(uv, TexParallaxSampler);
-		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, refractedViewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight);
+		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, refractedViewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, parallaxSurfaceHeight, parallaxSignedHeightUV, parallaxBaseRelief);
 		if (SharedData::extendedMaterialSettings.EnableShadows && parallaxShadowQuality > 0.0) {
 			MESH_TV_HEIGHT(sh0, TexParallaxSampler, SampParallaxSampler, uv, mipLevel, 0);
 		}
@@ -1432,7 +1442,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		                          ExtendedMaterials::TerrainMaxWeightedHeightScale(input, displacementParams) > 0.01;
 		[branch] if (doTerrainPom)
 		{
-			uv = ExtendedMaterials::GetParallaxCoords(input, viewPosition.z, uv, mipLevels, terrainMaxTexDim, viewDirection, tbnTr, screenNoise, displacementParams, sharedOffset, parallaxSurfaceHeight, weights);
+			uv = ExtendedMaterials::GetParallaxCoords(input, viewPosition.z, uv, mipLevels, terrainMaxTexDim, viewDirection, tbnTr, screenNoise, displacementParams, sharedOffset, parallaxSurfaceHeight, parallaxSignedHeightUV, parallaxBaseRelief, weights);
 		}
 		else if (SharedData::extendedMaterialSettings.EnableHeightBlending)
 		{
@@ -1482,6 +1492,27 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		parallaxSurfaceHeight.y = 0.0;
 #			endif
 	wetnessParallaxOffset = WetnessEffects::GetParallaxSampleOffset(uv - uvOriginal, ddx(uvOriginal), ddy(uvOriginal), parallaxSurfaceHeight.y);
+#		endif
+#	endif
+
+#	if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING) && defined(DEFERRED)
+	// Depth of the parallax surface relative to the polygon, for screen-space effects (Masks2.y), and the
+	// relief protrusion above the polygon for silhouettes (Masks2.z)
+	float ssdmDepthOffset = 0.0;
+	float ssdmProtrusion = 0.0;
+#		if defined(EMAT) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+	ssdmDepthOffset = ScreenSpaceDisplacementMapping::GetParallaxDepthOffset(input.WorldPosition.xyz, uvOriginal, uv, parallaxSignedHeightUV, tbnTr[2]);
+	ssdmProtrusion = ScreenSpaceDisplacementMapping::GetParallaxProtrusion(input.WorldPosition.xyz, uvOriginal, parallaxBaseRelief);
+	// The relief belongs to the front side; the back of a two-sided mesh has none to show
+	if (!frontFace)
+		ssdmProtrusion = 0.0;
+#			if defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+	// Interlayer parallax shows a layer beneath a flat coat; the coat stays the visible surface
+	if ((PBRFlags & PBR::Flags::InterlayerParallax) != 0) {
+		ssdmDepthOffset = 0.0;
+		ssdmProtrusion = 0.0;
+	}
+#			endif
 #		endif
 #	endif
 
@@ -3402,7 +3433,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	// Stored as 1 - vertexAO so the cleared default (0) means no occlusion
 	// for pixels that do not write to this RT (sky, water, grass, effects).
+#		if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
+	// .y: parallax depth offset, .z: silhouette protrusion, both in game units. The target has the .z
+	// channel only when silhouettes were on at startup; .w stays the blend alpha.
+	psout.Masks2 = float4(1.0 - vertexAO, ssdmDepthOffset, ssdmProtrusion, psout.Diffuse.w);
+#		else
 	psout.Masks2 = float4(1.0 - vertexAO, 0, 0, psout.Diffuse.w);
+#		endif
 
 	// Additive layers (e.g. weapon blood sheen) only add light, so keep the normals and glossiness beneath them
 	const bool additiveLighting = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::AdditiveLighting;

@@ -11,7 +11,13 @@ Texture2D<float3> SpecularTexture : register(t0);
 Texture2D<unorm float3> AlbedoTexture : register(t1);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t2);
 Texture2D<float3> MasksTexture : register(t3);
+// Screen Space Displacement Mapping widens Masks2 to R16G16_FLOAT (depth offset in .y), or to
+// R16G16B16A16_FLOAT when its silhouettes were on at startup (protrusion in .z); missing channels read as 0
+#if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
+Texture2D<float4> Masks2Texture : register(t9);
+#else
 Texture2D<unorm float> Masks2Texture : register(t9);
+#endif
 
 RWTexture2D<float4> MainRW : register(u0);
 RWTexture2D<float4> NormalTAAMaskSpecularMaskRW : register(u1);
