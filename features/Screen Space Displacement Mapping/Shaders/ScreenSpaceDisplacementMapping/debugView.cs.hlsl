@@ -4,8 +4,9 @@
 // Mode 1, relief contour height (Masks2.z): green above the local mean (stones, C > 0), red below it (joints
 //   and a stone's lower edge, C < 0), brightness = |C| / VisualRange.
 // Mode 2, silhouette coverage: pixels claimed by the scatter pass, cyan where an extension shows the
-//   mirrored surface texture, magenta where it falls back to the edge pixel (the same
-//   SSDMSilhouette::ColourSource rule the resolve applies), orange where a joint cuts in (dimmed when its
+//   mirrored surface texture, and where it falls back to the edge pixel (the same SSDMSilhouette::ColourSource
+//   rule the resolve applies) magenta when the mirrored pixel is off the surface's plane or the Edge texture
+//   source is selected, violet when it lies outside the render area; orange where a joint cuts in (dimmed when its
 //   background pixel is covered by an extension, so the resolve leaves it as is), brighter the farther the
 //   relief reached; contour height shown dimly underneath for context. Red marks holes: unclaimed pixels
 //   between two extension claims on opposite sides (left-right, up-down or diagonal) that are in front of
@@ -13,7 +14,9 @@
 //   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with
 //   temporal AA it is expected only along an extension's outer edge, which moves with the jitter.
 // Mode 3, contour (the scatter's decision, with its helpers: the height smoothed along the outline, the 5x5
-//   direction, the stone's column starting at the drawn surface, Masks2.y): on outline pixels, green where a
+//   direction, a stone's background past its relief or on its own plane farther on past the Outline Depth Gap
+//   with its height capped by that depth step, the stone's column starting at the drawn surface as far as the
+//   relief moves it along the line of sight, Masks2.y): on outline pixels, green where a
 //   stone extends, red where a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by
 //   the claim probability of a far sub-pixel stone; grey where the scatter claims nothing there: a stone
 //   skipped as a stacked sheet, shorter than half a pixel near the camera, or whose column covers nothing past
@@ -94,26 +97,47 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	if (contour == 0.0)
 		return dim;
 
+	const float3 untrusted = float3(0.0, 0.45, 1.0);
 	const float footprint = SSDMSilhouette::PixelFootprint(SceneDepth, pixel, basePoint);
-	// Stones take any depth jump past the Outline Depth Gap, including the farther stretch of a wall seen along
-	// its length; joints keep the grazing-surface tolerance so they only cut where the object really ends
-	float outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
-	float2 outward;
-	if (!SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward))
-		return dim;
-	// An outline the scatter leaves because its surface's orientation cannot be rebuilt from depth
-	float3 normal;
-	if (!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
-		return float3(0.0, 0.45, 1.0);
-	contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, pixel, contour, basePoint.z, footprint, outward, outlineGap);
-	outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
+	// Initialised for the compiler: every path that reads them sets them first
+	float outlineGap = 0.0;
+	float2 outward = 0.0;
+	float3 normal = float3(0.0, 0.0, -1.0);
+	if (contour > 0.0) {
+		// Stone: background past its relief or on its own plane farther on, which needs the normal first
+		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, pixel, basePoint.z))
+			return dim;
+		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
+		// Without a normal the plane test cannot run: an outline by depth alone is one the scatter leaves
+		if (!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
+			return SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward) ? untrusted : dim;
+		float largestStep;
+		if (!SSDMSilhouette::StoneOutlineDirection(SceneDepth, pixel, basePoint, normal, outlineGap, outward, largestStep))
+			return dim;
+		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, pixel, contour, basePoint.z, footprint, outward, normal, outlineGap);
+		contour = min(contour, largestStep / max(EdgeThresholdScale, 1e-3));
+		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
+	} else {
+		// Joint: keeps the grazing-surface tolerance so it only cuts where the object really ends
+		outlineGap = SSDMSilhouette::OutlineGap(contour, footprint);
+		if (!SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward))
+			return dim;
+		// An outline the scatter leaves because its surface's orientation cannot be rebuilt from depth
+		if (!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
+			return untrusted;
+		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, pixel, contour, basePoint.z, footprint, outward, normal, outlineGap);
+		outlineGap = SSDMSilhouette::OutlineGap(contour, footprint);
+	}
 	const float delta = SSDMSilhouette::ContourPixels(contour, footprint);
 	const float3 contourVector = SSDMSilhouette::ContourVector(pixel, basePoint, normal, contour, delta, outward);
 	const float range = max(VisualRange * 8.0, 1e-3);
 	// The first background pixel across the outline (one or two out), as the scatter takes it
 	const int2 first = SSDMSilhouette::PixelAlong(pixel, outward, 1.0);
 	const int2 second = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
-	const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
+	const bool firstIsBackground = delta > 0.0 ?
+	                                   SSDMSilhouette::IsStoneBackground(SSDMSilhouette::ViewPosition(float2(first), SceneDepth[first]), basePoint, normal, outlineGap) :
+	                                   IsBackground(first, basePoint.z, outlineGap);
+	const int2 behind = firstIsBackground ? first : second;
 
 	if (delta > 0.0) {
 		// Stacked-sheet test on the pixel behind the outline, then the walk
@@ -126,8 +150,9 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 			return grey;
 		const float2 direction = reach > 1e-4 ? contourVector.xy / reach : outward;
 		const float steps = min(max(round(reach), 1.0), (float)min(MaxSilhouettePixels, 127u));
-		if (!SSDMSilhouette::ColumnClaimsAny(SceneDepth, pixel, direction, float2(-outward.y, outward.x), steps, reach, basePoint.z,
-				SSDMSilhouette::DrawnDepth(basePoint.z, depthOffset), SSDMSilhouette::DrawnDepth(contourVector.z, depthOffset), outlineGap))
+		const float drawnOffset = SSDMSilhouette::ColumnDepthOffset(depthOffset, basePoint, normal, contour);
+		if (!SSDMSilhouette::ColumnClaimsAny(SceneDepth, pixel, direction, float2(-outward.y, outward.x), steps, reach, basePoint, normal,
+				SSDMSilhouette::DrawnDepth(basePoint.z, drawnOffset), SSDMSilhouette::DrawnDepth(contourVector.z, drawnOffset), outlineGap))
 			return grey;
 		return float3(0.0, lerp(0.35, 1.0, saturate(reach / range)) * claimProbability, 0.0);
 	}
@@ -185,10 +210,15 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 				const bool shown = SSDMSilhouette::InRenderArea(source) && SilhouetteClaims[source] == SSDMSilhouette::kEmptyClaim;
 				color = float3(1.0, 0.5, 0.0) * (shown ? lerp(0.5, 1.0, reach) : 0.35);
 			} else {
-				bool mirrored = false;
+				uint reason = SSDMSilhouette::kColourOutside;
 				[branch] if (SSDMSilhouette::InRenderArea(source))
-					SSDMSilhouette::ColourSource(target, source, SilhouetteClaims, SceneDepth, Masks2Texture, mirrored);
-				color = (mirrored ? float3(0.0, 1.0, 1.0) : float3(1.0, 0.0, 1.0)) * lerp(0.35, 1.0, reach);
+					SSDMSilhouette::ColourSource(target, source, SceneDepth, Masks2Texture, reason);
+				float3 reasonColor = float3(1.0, 0.0, 1.0);  // off the surface's plane, or the Edge texture source
+				if (reason == SSDMSilhouette::kColourMirrored)
+					reasonColor = float3(0.0, 1.0, 1.0);
+				else if (reason == SSDMSilhouette::kColourOutside)
+					reasonColor = float3(0.55, 0.0, 1.0);
+				color = reasonColor * lerp(0.35, 1.0, reach);
 			}
 		}
 		if (claim == SSDMSilhouette::kEmptyClaim && IsHole(int2(dispatchID)))

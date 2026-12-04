@@ -11,7 +11,8 @@
 // Every extended pixel shows its outline pixel's relief. The colour comes from the pixel mirrored into
 // the surface at the same distance from the outline (SSDMSilhouette::ColourSource), so the extension
 // continues the surface's own texture instead of repeating one edge pixel; it falls back to the outline's
-// edge pixel where the mirror leaves the surface, or when the Edge texture source is selected. The motion
+// edge pixel where the mirror leaves the surface's plane or the view, or when the Edge texture source is
+// selected. A mirror another extension covers still counts: its colour is read from the copy. The motion
 // vector (so TAA and upscalers reproject the extension with the surface) and the normal/TAA-mask texel
 // (whose mask channels are 0 for every opaque pixel; the normal keeps vanilla SSR consistent) always come
 // from the edge pixel, keeping one extension consistent. Sources are read from copies taken before the
@@ -52,8 +53,8 @@ RWTexture2D<float4> NormalTAAMaskSpecularMaskRW : register(u2);
 		return;
 	}
 
-	bool mirrored;
-	const int2 colourSource = SSDMSilhouette::ColourSource(target, source, SilhouetteClaims, SceneDepth, Masks2Texture, mirrored);
+	uint reason;
+	const int2 colourSource = SSDMSilhouette::ColourSource(target, source, SceneDepth, Masks2Texture, reason);
 
 	MainRW[target] = MainCopy[colourSource];
 	MotionVectorsRW[target] = MotionVectorsCopy[source];

@@ -315,17 +315,6 @@ namespace SSDMSilhouette
 		return lerp(startDepth, tipDepth, saturate(step / max(reach, 1.0)));
 	}
 
-	/**
-	 * Whether a stone's column covers a pixel at view depth `depth` (spec 001 R3): the column passes in front of
-	 * what is there, and what is there lies past the outline rather than on the outline's own surface. Pixels
-	 * the column passes behind (a nearer object) or over its own surface are not covered, and the walk goes on.
-	 * `outlineDepth` is the outline's polygon depth, the depth its neighbours in the depth buffer are compared with.
-	 */
-	bool ColumnCovers(float depth, float columnDepth, float outlineDepth, float outlineGap)
-	{
-		return depth > columnDepth + DepthBias && depth - outlineDepth > outlineGap;
-	}
-
 	// Near range, in game units of view depth, within which an extension shorter than a pixel is drawn solid or
 	// not at all, and the range over which it slides to partial coverage beyond it (spec 008 FR-004). Fixed
 	// tuning constants, not settings.
@@ -363,30 +352,6 @@ namespace SSDMSilhouette
 	int2 BandPixel(int2 source, float2 direction, float step, float2 offset)
 	{
 		return int2(floor(float2(source) + direction * step + offset + 0.5));
-	}
-
-	/**
-	 * Whether a stone's column walk claims any pixel (the scatter's walk without claiming): at each step, either
-	 * sample of the band across the column (BandHalfWidth along `tangent`, the outline's tangent).
-	 */
-	bool ColumnClaimsAny(Texture2D<float> sceneDepth, int2 source, float2 direction, float2 tangent, float steps, float reach, float outlineDepth, float startDepth, float tipDepth, float outlineGap)
-	{
-		const float2 bandOffset = tangent * BandHalfWidth(tangent);
-		[loop] for (float k = 1.0; k <= steps; k += 1.0)
-		{
-			const int2 targetA = BandPixel(source, direction, k, -bandOffset);
-			const int2 targetB = BandPixel(source, direction, k, bandOffset);
-			const bool insideA = InRenderArea(targetA);
-			const bool insideB = InRenderArea(targetB);
-			if (!insideA && !insideB)
-				return false;
-			const float columnDepth = ColumnDepth(k, reach, startDepth, tipDepth);
-			if (insideA && ColumnCovers(ViewDepth(sceneDepth, targetA), columnDepth, outlineDepth, outlineGap))
-				return true;
-			if (insideB && ColumnCovers(ViewDepth(sceneDepth, targetB), columnDepth, outlineDepth, outlineGap))
-				return true;
-		}
-		return false;
 	}
 
 	// Fraction of the Outline Depth Gap a parallel surface must lie off the outline's plane to be another sheet
@@ -428,6 +393,124 @@ namespace SSDMSilhouette
 	}
 
 	/**
+	 * Whether a position rebuilt from depth lies past a stone's outline at `basePoint` (spec 012 R2): farther than
+	 * the outline by more than DepthBias and the Outline Depth Gap, and either past the stone's relief
+	 * (`outlineGap`, StoneOutlineGap: a surface lying within the stone's own height behind it is not one it
+	 * extends over) or on the stone's own plane farther on (ContinuesPlane: a surface seen along its length). On
+	 * its own plane every pixel of a stone takes the step its low rim already takes, so its tallest pixels act
+	 * wherever its rim does; the column's depth test decides what the stone hides there.
+	 */
+	bool IsStoneBackground(float3 position, float3 basePoint, float3 normal, float outlineGap)
+	{
+		const float depthStep = position.z - basePoint.z;
+		return depthStep > DepthBias && depthStep > EdgeThresholdMin && (depthStep > outlineGap || ContinuesPlane(position, basePoint, normal));
+	}
+
+	/**
+	 * Whether some 8-neighbour of a stone pixel lies farther than it by more than the Outline Depth Gap and
+	 * DepthBias. IsStoneBackground needs as much, so a pixel without such a neighbour is no stone outline, and
+	 * pixels inside surfaces seen at moderate angles leave after these 8 taps, before their normal is rebuilt.
+	 */
+	bool HasFartherNeighbour(Texture2D<float> sceneDepth, int2 pixel, float centerDepth)
+	{
+		const float threshold = max(EdgeThresholdMin, DepthBias);
+		[unroll] for (int y = -1; y <= 1; ++y)
+		{
+			[unroll] for (int x = -1; x <= 1; ++x)
+			{
+				const int2 neighbour = pixel + int2(x, y);
+				if ((x != 0 || y != 0) && InRenderArea(neighbour) && ViewDepth(sceneDepth, neighbour) - centerDepth > threshold)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * OutlineDirection for a stone pixel, with IsStoneBackground as the background test: the same 5x5 window,
+	 * render-area skip, membership on the 8 neighbours and cancellation rule. `largestStep` is the largest view-depth
+	 * step from `basePoint` to a background 8-neighbour (0 when there is none), from which the scatter caps the
+	 * stone's height (spec 012 R2).
+	 */
+	bool StoneOutlineDirection(Texture2D<float> sceneDepth, int2 pixel, float3 basePoint, float3 normal, float outlineGap, out float2 direction, out float largestStep)
+	{
+		float2 sum = 0.0;
+		bool outline = false;
+		largestStep = 0.0;
+		[unroll] for (int y = -2; y <= 2; ++y)
+		{
+			[unroll] for (int x = -2; x <= 2; ++x)
+			{
+				const int2 neighbour = pixel + int2(x, y);
+				[branch] if ((x != 0 || y != 0) && InRenderArea(neighbour))
+				{
+					const float3 position = ViewPosition(float2(neighbour), sceneDepth[neighbour]);
+					if (IsStoneBackground(position, basePoint, normal, outlineGap)) {
+						sum += float2(x, y);
+						if (abs(x) <= 1 && abs(y) <= 1) {
+							outline = true;
+							largestStep = max(largestStep, position.z - basePoint.z);
+						}
+					}
+				}
+			}
+		}
+		const float sumLength = length(sum);
+		direction = sumLength > 0.0 ? sum / sumLength : float2(0.0, 0.0);
+		return outline && sumLength >= 0.5;
+	}
+
+	/**
+	 * Drawn-surface offset (Masks2.y) a stone's column takes at its outline pixel (spec 012 R5): at most what the
+	 * relief can move the surface along the line of sight there, EdgeThresholdScale times the contour height (as
+	 * in the outline gap) times the cosine between the surface normal and the view ray. Facing the camera the
+	 * drawn offset passes unchanged. As the face turns edge-on, the material shortens its parallax shift, so the
+	 * offset it reports measures the shift along the surface rather than the relief along the pixel's ray; the
+	 * bound falls to 0 and the column starts at the polygon's depth. It changes continuously with the view.
+	 */
+	float ColumnDepthOffset(float depthOffset, float3 basePoint, float3 normal, float contourHeight)
+	{
+		const float bound = abs(dot(normal, normalize(basePoint))) * EdgeThresholdScale * max(abs(contourHeight), EdgeThresholdMin);
+		return clamp(depthOffset, -bound, bound);
+	}
+
+	/**
+	 * Whether a stone's column covers the pixel at view position `position` (spec 001 R3): the column passes in
+	 * front of what is there, and what is there lies past the outline (IsStoneBackground) rather than on the
+	 * stone's own surface within the Outline Depth Gap. Pixels the column passes behind (a nearer object) or over
+	 * its own surface are not covered, and the walk goes on. `basePoint` is the outline's polygon point, which its
+	 * neighbours in the depth buffer are compared with.
+	 */
+	bool ColumnCovers(float3 position, float columnDepth, float3 basePoint, float3 normal, float outlineGap)
+	{
+		return position.z > columnDepth + DepthBias && IsStoneBackground(position, basePoint, normal, outlineGap);
+	}
+
+	/**
+	 * Whether a stone's column walk claims any pixel (the scatter's walk without claiming): at each step, either
+	 * sample of the band across the column (BandHalfWidth along `tangent`, the outline's tangent).
+	 */
+	bool ColumnClaimsAny(Texture2D<float> sceneDepth, int2 source, float2 direction, float2 tangent, float steps, float reach, float3 basePoint, float3 normal, float startDepth, float tipDepth, float outlineGap)
+	{
+		const float2 bandOffset = tangent * BandHalfWidth(tangent);
+		[loop] for (float k = 1.0; k <= steps; k += 1.0)
+		{
+			const int2 targetA = BandPixel(source, direction, k, -bandOffset);
+			const int2 targetB = BandPixel(source, direction, k, bandOffset);
+			const bool insideA = InRenderArea(targetA);
+			const bool insideB = InRenderArea(targetB);
+			if (!insideA && !insideB)
+				return false;
+			const float columnDepth = ColumnDepth(k, reach, startDepth, tipDepth);
+			if (insideA && ColumnCovers(ViewPosition(float2(targetA), sceneDepth[targetA]), columnDepth, basePoint, normal, outlineGap))
+				return true;
+			if (insideB && ColumnCovers(ViewPosition(float2(targetB), sceneDepth[targetB]), columnDepth, basePoint, normal, outlineGap))
+				return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Whether a joint's cut of `length` pixels would leave the object (spec 007 R5 thin guard). The cut covers the
 	 * outline pixel and `length - 1` pixels inwards, so the guard walks `length` pixels inwards from the outline:
 	 * the cut's inner pixels and one past its inner edge, which must still be the object. A pixel outside the
@@ -455,9 +538,11 @@ namespace SSDMSilhouette
 	}
 
 	/**
-	 * Smallest depth jump that marks a stone's outline (spec 007 R10): the Outline Depth Gap scaled with the
-	 * relief. On a wall seen along its length, the next pixels lie farther along the same wall by more than
-	 * that, so each stone extends over the stretch of wall behind it, as it would hide it in reality.
+	 * Smallest depth jump that marks a stone's outline against a background other than its own surface (spec 007
+	 * R10): the Outline Depth Gap scaled with the relief, so a stone does not extend over a surface lying within
+	 * its own height behind it. Its own plane farther on, on a surface seen along its length, counts past the
+	 * Outline Depth Gap alone (IsStoneBackground), so each stone extends over the stretch of wall behind it, as
+	 * it would hide it in reality.
 	 */
 	float StoneOutlineGap(float contourHeight)
 	{
@@ -485,11 +570,12 @@ namespace SSDMSilhouette
 	 * them on distinct pixels on diagonals). One counts when it is inside the render area and not sky, has a
 	 * contour height of the same sign, lies on the same surface (within the grazing-surface tolerance of
 	 * OutlineGap, scaled with its distance, since a wall seen along its length changes depth quickly along its
-	 * own outline) and is itself on the outline (the pixel one step outwards from it is background). Its weight
+	 * own outline) and is itself on the outline (the pixel one step outwards from it is background: for a stone
+	 * by IsStoneBackground from the neighbour, with the centre's `normal`; for a joint by depth alone). Its weight
 	 * falls with its height's difference from the centre's, so a stone keeps its step against a lower stone,
 	 * and the sign test keeps its edge against a joint sharp. The centre has weight 1.
 	 */
-	float SmoothedContour(Texture2D<float> sceneDepth, Texture2D<float4> masks2, int2 pixel, float contour, float centerDepth, float footprint, float2 outward, float outlineGap)
+	float SmoothedContour(Texture2D<float> sceneDepth, Texture2D<float4> masks2, int2 pixel, float contour, float centerDepth, float footprint, float2 outward, float3 normal, float outlineGap)
 	{
 		const float2 tangent = float2(-outward.y, outward.x);
 		const float spacing = 1.0 / max(max(abs(tangent.x), abs(tangent.y)), 1e-3);
@@ -505,14 +591,19 @@ namespace SSDMSilhouette
 			const float rawDepth = sceneDepth[neighbour];
 			if (rawDepth >= 1.0)
 				continue;
-			const float depth = ViewPosition(float2(neighbour), rawDepth).z;
+			const float3 position = ViewPosition(float2(neighbour), rawDepth);
+			const float depth = position.z;
 			const float neighbourContour = masks2[neighbour].z * SilhouetteScale * saturate((MaxDistance - depth) / max(FadeRange, 1.0));
 			if (neighbourContour == 0.0 || sign(neighbourContour) != sign(contour))
 				continue;
 			if (abs(depth - centerDepth) > max(outlineGap, kSurfaceSlopeLimit * footprint * abs(offsets[i]) * spacing))
 				continue;
 			const int2 probe = PixelAlong(neighbour, outward, 1.0);
-			if (!InRenderArea(probe) || !IsBackgroundDepth(ViewDepth(sceneDepth, probe), depth, outlineGap))
+			if (!InRenderArea(probe))
+				continue;
+			const float3 probePosition = ViewPosition(float2(probe), sceneDepth[probe]);
+			const bool probeIsBackground = contour > 0.0 ? IsStoneBackground(probePosition, position, normal, outlineGap) : IsBackgroundDepth(probePosition.z, depth, outlineGap);
+			if (!probeIsBackground)
 				continue;
 			const float difference = (neighbourContour - contour) / scale;
 			const float weight = 1.0 / (1.0 + difference * difference);
@@ -522,36 +613,44 @@ namespace SSDMSilhouette
 		return sum / weights;
 	}
 
+	// Why ColourSource chose its pixel (the Coverage debug view colours extensions by it)
+	static const uint kColourMirrored = 0;     // the mirrored pixel, on the surface's plane
+	static const uint kColourEdgeSetting = 1;  // the outline pixel: the Edge texture source is selected
+	static const uint kColourOutside = 2;      // the outline pixel: the mirrored pixel lies outside the render area
+	static const uint kColourOffPlane = 3;     // the outline pixel: the mirrored pixel is off the surface's plane
+
 	/**
-	 * Pixel whose colour an extended pixel shows (research R2/R3 of spec 003).
+	 * Pixel whose colour an extended pixel shows (research R2/R3 of spec 003, R3 of spec 012).
 	 *
 	 * Mirrored: the pixel at the same distance inside the outline as `target` lies outside it,
 	 * s = source + (source - target), so the extension continues the surface's own texture at 1:1 density.
-	 * It is used only when it is inside the render area, not claimed itself (the main copy there still holds
-	 * background) and on the plane of `source`'s surface. The plane test, rather than a view-depth
-	 * difference, keeps working on surfaces seen at grazing angles, where depth changes quickly along the
-	 * surface. Otherwise, or when TextureSource is Edge, the extension's own outline pixel `source` is returned.
+	 * It is used when it is inside the render area and on the plane of `source`'s surface. The colour is read
+	 * from the main copy taken before the scatter, so a mirror claimed by another extension still shows what
+	 * the scene drew there: on a surface seen along its length, nearer stones extend over the mirror, which is
+	 * still this stone's surface. The plane test refuses background and other objects; rather than a view-depth
+	 * difference, it keeps working on surfaces seen at grazing angles, where depth changes quickly along the
+	 * surface, and it allows kPlaneSlack per game unit of distance for the error of a normal rebuilt from depth,
+	 * since one pixel spans many units of a grazing face. Otherwise, or when TextureSource is Edge, the
+	 * extension's own outline pixel `source` is returned; `reason` says which case applied.
 	 * `source` always has a valid normal: the scatter only extends outlines where ReconstructNormal succeeds,
 	 * and never on the render area's one-pixel frame.
 	 */
-	int2 ColourSource(int2 target, int2 source, Texture2D<uint> claims, Texture2D<float> sceneDepth, Texture2D<float4> masks2, out bool mirrored)
+	int2 ColourSource(int2 target, int2 source, Texture2D<float> sceneDepth, Texture2D<float4> masks2, out uint reason)
 	{
-		mirrored = false;
 		const int2 mirror = source + (source - target);
-		// Nested branches: HLSL evaluates both sides of ||, and the load at `mirror` must follow the bounds check
+		reason = TextureSource == kTextureSourceMirrored ? kColourOutside : kColourEdgeSetting;
+		// Nested condition: the load at `mirror` must follow the bounds check
 		[branch] if (TextureSource == kTextureSourceMirrored && InRenderArea(mirror))
 		{
-			[branch] if (claims[mirror] == kEmptyClaim)
-			{
-				const float3 basePoint = ViewPosition(float2(source), sceneDepth[source]);
-				const float3 mirrorPoint = ViewPosition(float2(mirror), sceneDepth[mirror]);
-				float3 normal;
-				ReconstructNormal(sceneDepth, source, basePoint, normal);
-				const float threshold = max(EdgeThresholdMin, EdgeThresholdScale * abs(masks2[source].z) * SilhouetteScale);
-				mirrored = abs(dot(mirrorPoint - basePoint, normal)) <= threshold;
-			}
+			const float3 basePoint = ViewPosition(float2(source), sceneDepth[source]);
+			const float3 mirrorPoint = ViewPosition(float2(mirror), sceneDepth[mirror]);
+			float3 normal;
+			ReconstructNormal(sceneDepth, source, basePoint, normal);
+			const float3 offset = mirrorPoint - basePoint;
+			const float threshold = max(max(EdgeThresholdMin, EdgeThresholdScale * abs(masks2[source].z) * SilhouetteScale), kPlaneSlack * length(offset));
+			reason = abs(dot(offset, normal)) <= threshold ? kColourMirrored : kColourOffPlane;
 		}
-		return mirrored ? mirror : source;
+		return reason == kColourMirrored ? mirror : source;
 	}
 }
 

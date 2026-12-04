@@ -6,8 +6,12 @@
 // from the background in its 5x5 neighbourhood, so a stone extends as one block of one length and direction.
 // Stones (C > 0) extend it outwards, joints (C < 0) cut it inwards. Interior pixels never reach the outline,
 // so joints stay where the mesh puts them or recess, and an outline is never raised as a whole. For stones,
-// the farther stretch of a wall seen along its length counts as past the outline, so each stone covers the
-// wall behind it as it would in reality; joints cut only where the object really ends. An outline pixel acts
+// the background is anything past the stone's relief (a depth jump above twice C) or its own surface farther
+// on past the Outline Depth Gap (SSDMSilhouette::IsStoneBackground), so on a wall seen along its length each
+// stone covers the wall behind it as it would in reality, its tallest pixels at the same depth step as its
+// rim. Its height is then capped at half that step, the most the relief gap lets act there, so as a surface
+// turns towards its length its stones grow continuously to full height instead of appearing whole at one
+// angle. Joints cut only where the object really ends. An outline pixel acts
 // only where its surface's orientation can be rebuilt from depth: on surfaces seen at moderate angles by the
 // depth step to its neighbours, and on a plane seen edge-on, at any angle and distance, by the plane its
 // neighbours continue (SSDMSilhouette::PlanarSide), so a corridor wall extends all along its length. The movement follows where the relief column really points on
@@ -22,8 +26,10 @@
 // the column as wide as the spacing between neighbouring outline pixels (1 px on axis-aligned outlines, √2 on
 // diagonals), so neighbouring columns tile the extended area without holes on any slope. The column starts at the surface the
 // parallax drew at the outline, the polygon point moved by Masks2.y along the pixel's ray, so it continues the
-// drawn stone without a step in depth; outline and background tests keep the polygon depth, which is what the
-// neighbours in the depth buffer hold. A stone is not extended when the background just past it is a
+// drawn stone without a step in depth. That offset is taken only as far as the relief can move the surface
+// along the line of sight (SSDMSilhouette::ColumnDepthOffset): at grazing angles the material shortens its
+// shift and Masks2.y no longer measures the relief, so the column starts at the polygon there. Outline and
+// background tests keep the polygon depth, which is what the neighbours in the depth buffer hold. A stone is not extended when the background just past it is a
 // parallel surface right behind it (overlapping tiles, shingles, planks), whose tip would otherwise grow
 // longer and repeat on the row below. An extension shorter than a pixel is drawn solid or not at all near
 // the camera (solid when it covers at least half its pixel), so nothing blinks there; beyond 1500-2000 units
@@ -77,29 +83,52 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 	if (contour == 0.0)
 		return;
 
-	// Most relief pixels lie inside their surface: leave before the normal or any other neighbour work
 	const float footprint = SSDMSilhouette::PixelFootprint(SceneDepth, source, basePoint);
-	// Stones take any depth jump past the Outline Depth Gap, including the farther stretch of a wall seen along
-	// its length; joints keep the grazing-surface tolerance so they only cut where the object really ends
-	float outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
+	float outlineGap;
 	float2 outward;
-	if (!SSDMSilhouette::OutlineDirection(SceneDepth, source, basePoint.z, outlineGap, outward))
-		return;
-
-	// One height per stone along the outline: the smoothed height (same sign) drives every later step
-	contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, source, contour, basePoint.z, footprint, outward, outlineGap);
-	outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
-
 	float3 normal;
-	if (!SSDMSilhouette::ReconstructNormal(SceneDepth, source, basePoint, normal))
-		return;
+	if (contour > 0.0) {
+		// Stone: its background is anything past its relief, or its own plane farther on past the Outline Depth
+		// Gap (SSDMSilhouette::IsStoneBackground), so the plane test needs the normal first. Most relief pixels
+		// lie inside their surface and leave at the 8-neighbour pre-check, before the normal
+		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, source, basePoint.z))
+			return;
+		if (!SSDMSilhouette::ReconstructNormal(SceneDepth, source, basePoint, normal))
+			return;
+		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
+		float largestStep;
+		if (!SSDMSilhouette::StoneOutlineDirection(SceneDepth, source, basePoint, normal, outlineGap, outward, largestStep))
+			return;
+		// One height per stone along the outline: the smoothed height drives every later step
+		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, source, contour, basePoint.z, footprint, outward, normal, outlineGap);
+		// At most the height the relief gap lets act at this depth step: on its own plane a stone acts as a whole
+		// from the step its rim acts at and grows to full height as the surface turns towards its length, rather
+		// than appearing whole at one angle; a background past the relief (step > 2C) leaves the height as is
+		contour = min(contour, largestStep / max(EdgeThresholdScale, 1e-3));
+		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
+	} else {
+		// Joint: keeps the grazing-surface tolerance, so it only cuts where the object really ends; most relief
+		// pixels lie inside their surface and leave here, before the normal or any other neighbour work
+		outlineGap = SSDMSilhouette::OutlineGap(contour, footprint);
+		if (!SSDMSilhouette::OutlineDirection(SceneDepth, source, basePoint.z, outlineGap, outward))
+			return;
+		if (!SSDMSilhouette::ReconstructNormal(SceneDepth, source, basePoint, normal))
+			return;
+		// One depth per joint along the outline: the smoothed height (same sign) drives every later step
+		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, source, contour, basePoint.z, footprint, outward, normal, outlineGap);
+		outlineGap = SSDMSilhouette::OutlineGap(contour, footprint);
+	}
+
 	const float delta = SSDMSilhouette::ContourPixels(contour, footprint);
 	const float3 contourVector = SSDMSilhouette::ContourVector(source, basePoint, normal, contour, delta, outward);
 
 	// What lies just past the outline: the first background pixel, one or two out along the outline's normal
 	const int2 first = SSDMSilhouette::PixelAlong(source, outward, 1.0);
 	const int2 second = SSDMSilhouette::PixelAlong(source, outward, 2.0);
-	const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
+	const bool firstIsBackground = delta > 0.0 ?
+	                                   SSDMSilhouette::IsStoneBackground(SSDMSilhouette::ViewPosition(float2(first), SceneDepth[first]), basePoint, normal, outlineGap) :
+	                                   IsBackground(first, basePoint.z, outlineGap);
+	const int2 behind = firstIsBackground ? first : second;
 
 	uint previous;
 	if (delta > 0.0) {
@@ -110,8 +139,10 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 
 		const float reach = length(contourVector.xy);
 		const float2 direction = reach > 1e-4 ? contourVector.xy / reach : outward;
-		const float startDepth = SSDMSilhouette::DrawnDepth(basePoint.z, masks2.y);
-		const float tipDepth = SSDMSilhouette::DrawnDepth(contourVector.z, masks2.y);
+		// The column starts at the drawn surface, as far as the relief can move it along the line of sight
+		const float drawnOffset = SSDMSilhouette::ColumnDepthOffset(masks2.y, basePoint, normal, contour);
+		const float startDepth = SSDMSilhouette::DrawnDepth(basePoint.z, drawnOffset);
+		const float tipDepth = SSDMSilhouette::DrawnDepth(contourVector.z, drawnOffset);
 		float steps = round(reach);
 		if (reach < 1.0) {
 			// Shorter than a pixel: solid or absent near the camera, partial coverage far away
@@ -139,10 +170,10 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 				break;
 			const float columnDepth = SSDMSilhouette::ColumnDepth(k, reach, startDepth, tipDepth);
 			if (insideA && any(targetA != lastA) &&
-				SSDMSilhouette::ColumnCovers(SSDMSilhouette::ViewDepth(SceneDepth, targetA), columnDepth, basePoint.z, outlineGap))
+				SSDMSilhouette::ColumnCovers(SSDMSilhouette::ViewPosition(float2(targetA), SceneDepth[targetA]), columnDepth, basePoint, normal, outlineGap))
 				InterlockedMin(SilhouetteClaims[targetA], SSDMSilhouette::PackClaim(columnDepth, source - targetA), previous);
 			if (insideB && any(targetB != targetA) && any(targetB != lastB) &&
-				SSDMSilhouette::ColumnCovers(SSDMSilhouette::ViewDepth(SceneDepth, targetB), columnDepth, basePoint.z, outlineGap))
+				SSDMSilhouette::ColumnCovers(SSDMSilhouette::ViewPosition(float2(targetB), SceneDepth[targetB]), columnDepth, basePoint, normal, outlineGap))
 				InterlockedMin(SilhouetteClaims[targetB], SSDMSilhouette::PackClaim(columnDepth, source - targetB), previous);
 			lastA = targetA;
 			lastB = targetB;
