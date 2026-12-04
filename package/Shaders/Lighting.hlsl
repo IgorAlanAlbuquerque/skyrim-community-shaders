@@ -1497,7 +1497,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #	if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING) && defined(DEFERRED)
 	// Depth of the parallax surface relative to the polygon, for screen-space effects (Masks2.y), and the
-	// relief protrusion above the polygon for silhouettes (Masks2.z)
+	// signed relief contour height for silhouettes (Masks2.z: stones +, joints -)
 	float ssdmDepthOffset = 0.0;
 	float ssdmProtrusion = 0.0;
 #		if defined(EMAT) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
@@ -3443,7 +3443,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Stored as 1 - vertexAO so the cleared default (0) means no occlusion
 	// for pixels that do not write to this RT (sky, water, grass, effects).
 #		if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
-	// .y: parallax depth offset, .z: silhouette protrusion, both in game units. The target has the .z
+	// .y: parallax depth offset, .z: signed relief contour height for silhouettes, both in game units. The target has the .z
 	// channel only when silhouettes were on at startup; .w stays the blend alpha.
 	psout.Masks2 = float4(1.0 - vertexAO, ssdmDepthOffset, ssdmProtrusion, psout.Diffuse.w);
 #		else

@@ -81,24 +81,35 @@ namespace ScreenSpaceDisplacementMapping
 	}
 
 	/**
-	 * Protrusion of the relief column above this pixel's polygon point, in game units (>= 0).
+	 * Signed relief contour height of the relief point drawn at this pixel, in game units: how far the outline
+	 * moves where this point forms it. Positive above the local mean (stones extend), negative below it (joints,
+	 * mortar and a stone's lower bevelled edge cut in), 0 where the region is not eligible.
 	 *
-	 * Eligibility and height are separate. A point may protrude only if its region stands out from the
-	 * surrounding relief by more than ReliefThreshold, measured in game units as the parallax draws it:
-	 * the region height (baseRelief.w, about 4x4 texels averaged, so a smooth stone face passes or fails as
-	 * a whole) minus the local mean, times the material's UV-unit height scale and the texture's world scale.
+	 * Eligibility and height are separate. A point may move the outline only if its region stands out from, or
+	 * sinks below, the surrounding relief by more than ReliefThreshold, measured in game units as the parallax
+	 * draws it: the region height (baseRelief.w, the height map averaged down to 512 texels at the default
+	 * settings and dilated to the farthest of its diagonal neighbours, so a stone face, borders included, passes
+	 * or fails as a whole) minus the local mean (a few mips coarser, per Relief Neighbourhood), times the
+	 * material's UV-unit height scale and the texture's world scale. Both heights are read at mips fixed relative
+	 * to the texture (GetParallaxCoords), not the screen, so the measure, and the Relief debug reading, are the
+	 * same at every distance. The ramp past the threshold is a tenth of it wide, so a stone that qualifies keeps
+	 * its full height instead of fading.
 	 * Because the measure is the relief the player sees, the decision does not depend on how a pack encodes
 	 * its height map (range, mid-level, contrast): a shallow bark map and a deep stone map that draw the same
 	 * depth get the same answer. A height map that is uniform or sits high everywhere has no relief and
-	 * protrudes nowhere. An eligible point protrudes by its height above the lower of the mesh plane and the
-	 * local mean, so bricks on maps POM draws entirely sunk still stand out by their height over the joints.
+	 * protrudes nowhere.
+	 * The contour height is the point's height above the local mean, whichever side of it the point's region is
+	 * on, so a stone's border whose region averages below the mean keeps its height. On an outline a stone's
+	 * extension plus the cut of the joint beside it spans the stone's height above that joint as drawn, while
+	 * the object's mean outline stays on the mesh's line and points below their surroundings never pass it.
+	 * Bricks on maps POM draws entirely sunk still extend, since they stand above the mean.
 	 * Written to Masks2.z for the silhouette scatter pass, or, while the Relief debug channel is shown
-	 * (ReliefDebug), the region relief itself so it can be read in game units.
+	 * (ReliefDebug), the signed region relief itself so it can be read in game units.
 	 * Must be called from uniform control flow: it takes screen-space derivatives.
 	 *
 	 * @param worldPosition Camera-relative world position of the polygon (Lighting input.WorldPosition).
 	 * @param uvOriginal    Mesh UV before parallax.
-	 * @param baseRelief    GetParallaxCoords output: (height at uvOriginal, local mean, UV-unit scale, region height).
+	 * @param baseRelief    GetParallaxCoords output: (height at the drawn point, local mean, UV-unit scale, dilated region height).
 	 */
 	float GetParallaxProtrusion(float3 worldPosition, float2 uvOriginal, float4 baseRelief)
 	{
@@ -108,14 +119,15 @@ namespace ScreenSpaceDisplacementMapping
 		const float reference = baseRelief.y;
 		const float relief = (baseRelief.w - reference) * baseRelief.z * j.worldUnitsPerUV;
 		if (SharedData::ssdmSettings.ReliefDebug != 0)
-			return j.valid ? clamp(max(relief, 0.0), 0.0, kMaxDepthOffset) : 0.0;
+			return j.valid ? clamp(relief, -kMaxDepthOffset, kMaxDepthOffset) : 0.0;
 
+		// A joint region sits below the local mean by about as much as the stones around it stand above it,
+		// so eligibility reads the region's distance from the mean either way
 		const float threshold = SharedData::ssdmSettings.ReliefThreshold;
-		const float eligible = saturate((relief - threshold) / max(0.5 * threshold, 0.05));
+		const float eligible = saturate((abs(relief) - threshold) / max(0.1 * threshold, 0.02));
 
-		const float floorHeight = min(0.5, reference);
-		const float protrusion = max(height - floorHeight, 0.0) * baseRelief.z * eligible * j.worldUnitsPerUV;
-		return j.valid ? clamp(protrusion, 0.0, kMaxDepthOffset) : 0.0;
+		const float contour = (height - reference) * baseRelief.z * eligible * j.worldUnitsPerUV;
+		return j.valid ? clamp(contour, -kMaxDepthOffset, kMaxDepthOffset) : 0.0;
 	}
 }
 

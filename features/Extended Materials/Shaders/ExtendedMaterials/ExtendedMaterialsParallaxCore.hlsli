@@ -8,10 +8,12 @@
 
 // signedHeightUV: height of the visible heightfield point above (+) or below (-) the mesh plane, in
 // texture UV units, faded out with the far blend exactly like the returned UV shift. 0 when no march ran.
-// baseRelief: for Screen Space Displacement Mapping's silhouettes, the normalized height of the texel under
-// the unshifted coords (x), its local mean from a coarser mip (y), the UV-unit scale
-// maxHeight * (1 - far blend) (z) and the height averaged over a small region around it (w), which decides
-// whether the point belongs to raised relief. Only filled while SSDM silhouettes are active; 0 otherwise.
+// baseRelief: for Screen Space Displacement Mapping's silhouettes, the normalized height at the point the
+// march hit, the returned coords (x), its local mean from a coarser mip (y), the UV-unit scale
+// maxHeight * (1 - far blend) (z) and the height averaged over a small region around it (w), dilated on
+// meshes to the farthest from the mean among it and 4 diagonal neighbours on the centre's side of the mean,
+// which decides whether the point belongs to relief that stands out. Only filled while SSDM silhouettes are
+// active; 0 otherwise.
 // Without Screen Space Displacement Mapping the output keeps its narrower type, because the wider one
 // changes the compiled code of every permutation even though nothing reads it there.
 #if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
@@ -213,19 +215,35 @@ float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 v
 		resultCoords = lerp(viewDirTS.xy * offset + coords.xy, coords, nearBlendToFar);
 
 #if defined(SCREEN_SPACE_DISPLACEMENT_MAPPING)
-		// Height of the texel under the unshifted coords, its local mean (the same height a few mips
-		// coarser) and its region height (about 4x4 texels averaged, always finer than the mean), normalized
-		// like the march's taps. Silhouettes measure relief against that mean, so a height map that sits high
-		// everywhere (bark, plaster) does not read as raised; the region height makes that decision once per
-		// stone face instead of per noisy texel.
+		// Height at the point the march hit (the relief this pixel shows, so an outline pixel's silhouette
+		// continues the stone drawn there; under the far blend the returned coords fall back to the unshifted
+		// ones), its region height (a stone face's average) and its local mean (the same height a few mips
+		// coarser), normalized like the march's taps. Silhouettes measure relief against that mean, so a height
+		// map that sits high everywhere (bark, plaster) does not read as raised; the region height makes that
+		// decision once per stone face instead of per noisy texel. On meshes the region height is dilated to the
+		// farthest from the mean of itself and 4 diagonal neighbours 2 region texels away, keeping the centre's
+		// side of the mean: near a stone's border the region averages stone and joint, and the dilation lets the
+		// border decide with the stone's centre, so a stone passes or fails as a whole. Terrain skips the taps,
+		// which would cost 4 more six-layer blends, and so does a custom height source, which has no texture
+		// size to place them.
+		// Region and mean are read at mips fixed relative to the height texture's size, not at the mip the
+		// screen selects: their offsets count from the mip at which the map is 2048 texels on its long side
+		// (so at the default Relief Neighbourhood the region is the map at 512 texels and the mean at 64), the
+		// same texels a 2K map shows up close. The decision therefore does not change with distance,
+		// resolution or mip bias, and a 4K pack measures the same stone faces as a 2K one. The base height is
+		// never coarser than the region, so far columns keep the stones' height.
 		[branch] if (SharedData::ssdmSettings.SilhouettesEnabled)
 		{
 			const float refMipBias = SharedData::ssdmSettings.ReliefReferenceMipBias;
 			const float regionMipBias = min(2.0, max(refMipBias - 1.0, 0.0));
 #	if defined(LANDSCAPE)
+			const float anchorMip = log2(max(maxTexDim, 1.0)) - 11.0;
+			const float regionMip = max(anchorMip + regionMipBias, 0.0);
+			const float refMip = max(anchorMip + refMipBias, 0.0);
 			float baseWeights[6];
 			float refWeights[6];
 			float regionWeights[6];
+			float detailMipLevels[6];
 			float refMipLevels[6];
 			float regionMipLevels[6];
 			[unroll] for (uint layer = 0; layer < 6; layer++)
@@ -233,12 +251,13 @@ float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 v
 				baseWeights[layer] = 0.0;
 				refWeights[layer] = 0.0;
 				regionWeights[layer] = 0.0;
-				refMipLevels[layer] = mipLevels[layer] + refMipBias;
-				regionMipLevels[layer] = mipLevels[layer] + regionMipBias;
+				detailMipLevels[layer] = min(mipLevels[layer], regionMip);
+				refMipLevels[layer] = refMip;
+				regionMipLevels[layer] = regionMip;
 			}
-			float baseHeight = GetTerrainHeight(noise, input, coords, mipLevels, params, blendFactor, w1, w2, sharedOffset, baseWeights);
-			float refHeight = GetTerrainHeight(noise, input, coords, refMipLevels, params, blendFactor, w1, w2, sharedOffset, refWeights);
-			float regionHeight = GetTerrainHeight(noise, input, coords, regionMipLevels, params, blendFactor, w1, w2, sharedOffset, regionWeights);
+			float baseHeight = GetTerrainHeight(noise, input, resultCoords, detailMipLevels, params, blendFactor, w1, w2, sharedOffset, baseWeights);
+			float refHeight = GetTerrainHeight(noise, input, resultCoords, refMipLevels, params, blendFactor, w1, w2, sharedOffset, refWeights);
+			float regionHeight = GetTerrainHeight(noise, input, resultCoords, regionMipLevels, params, blendFactor, w1, w2, sharedOffset, regionWeights);
 #		if defined(TRUE_PBR)
 			baseHeight = baseHeight * scalercp + 0.5;
 			refHeight = refHeight * scalercp + 0.5;
@@ -250,31 +269,52 @@ float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 v
 #		endif
 #	else
 #		if defined(EM_PARALLAX_CUSTOM_HEIGHT)
-			float baseHeight = EMParallaxCustomHeight(coords, mipLevel);
-			float refHeight = EMParallaxCustomHeight(coords, mipLevel + refMipBias);
-			float regionHeight = EMParallaxCustomHeight(coords, mipLevel + regionMipBias);
+			// A custom height source has no texture to size, so it keeps mips relative to the screen's
+			float baseHeight = EMParallaxCustomHeight(resultCoords, mipLevel);
+			float refHeight = EMParallaxCustomHeight(resultCoords, mipLevel + refMipBias);
+			float regionHeight = EMParallaxCustomHeight(resultCoords, mipLevel + regionMipBias);
+			float4 regionTaps = regionHeight;
 #		else
+			float2 heightDims;
+			tex.GetDimensions(heightDims.x, heightDims.y);
+			const float anchorMip = log2(max(max(heightDims.x, heightDims.y), 1.0)) - 11.0;
+			const float regionMip = max(anchorMip + regionMipBias, 0.0);
+			const float refMip = max(anchorMip + refMipBias, 0.0);
+			const float detailMip = min(mipLevel, regionMip);
+			// Dilation taps on the diagonals, 2 region texels out: fixed relative to the texture like the region
+			const float2 tapUV = 2.0 * exp2(regionMip) / max(heightDims, 1.0);
+			const float2 tapCoords[4] = { resultCoords - tapUV, resultCoords + float2(tapUV.x, -tapUV.y),
+				resultCoords + float2(-tapUV.x, tapUV.y), resultCoords + tapUV };
 			float baseHeight;
 			float refHeight;
 			float regionHeight;
+			float4 regionTaps;
 #			if defined(TERRAIN_VARIATION)
 			[branch] if (applyMeshTV)
 			{
-				baseHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel, channel, meshOffset);
-				refHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel + refMipBias, channel, meshOffset);
-				regionHeight = StochasticHeightChannel(tex, texSampler, coords, mipLevel + regionMipBias, channel, meshOffset);
+				baseHeight = StochasticHeightChannel(tex, texSampler, resultCoords, detailMip, channel, meshOffset);
+				refHeight = StochasticHeightChannel(tex, texSampler, resultCoords, refMip, channel, meshOffset);
+				regionHeight = StochasticHeightChannel(tex, texSampler, resultCoords, regionMip, channel, meshOffset);
+				[unroll] for (uint tap = 0; tap < 4; tap++)
+					regionTaps[tap] = StochasticHeightChannel(tex, texSampler, tapCoords[tap], regionMip, channel, meshOffset);
 			}
 			else
 #			endif
 			{
-				baseHeight = tex.SampleLevel(texSampler, coords, mipLevel)[channel];
-				refHeight = tex.SampleLevel(texSampler, coords, mipLevel + refMipBias)[channel];
-				regionHeight = tex.SampleLevel(texSampler, coords, mipLevel + regionMipBias)[channel];
+				baseHeight = tex.SampleLevel(texSampler, resultCoords, detailMip)[channel];
+				refHeight = tex.SampleLevel(texSampler, resultCoords, refMip)[channel];
+				regionHeight = tex.SampleLevel(texSampler, resultCoords, regionMip)[channel];
+				[unroll] for (uint tap = 0; tap < 4; tap++)
+					regionTaps[tap] = tex.SampleLevel(texSampler, tapCoords[tap], regionMip)[channel];
 			}
 #		endif
 			baseHeight = AdjustDisplacementNormalized(baseHeight, params);
 			refHeight = AdjustDisplacementNormalized(refHeight, params);
 			regionHeight = AdjustDisplacementNormalized(regionHeight, params);
+			regionTaps = AdjustDisplacementNormalized(regionTaps, params);
+			const float4 tapDistances = abs(regionTaps - refHeight);
+			const float regionDistance = max(abs(regionHeight - refHeight), max(max(tapDistances.x, tapDistances.y), max(tapDistances.z, tapDistances.w)));
+			regionHeight = refHeight + sign(regionHeight - refHeight) * regionDistance;
 #	endif
 			baseRelief = float4(baseHeight, refHeight, maxHeight * (1.0 - nearBlendToFar), regionHeight);
 		}
