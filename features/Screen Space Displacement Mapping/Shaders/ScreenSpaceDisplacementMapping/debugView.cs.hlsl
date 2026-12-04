@@ -133,16 +133,15 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	}
 
 	// The cut claims nothing when it is sub-pixel, lies on a wall's face (the pixel behind it is the same surface
-	// farther on), would split a thin structure, or its first mirrored pixel (two out) is off screen or not
-	// background
+	// farther on), would split a thin structure, or its first mirrored pixel, the first background pixel past the
+	// outline (`behind`, which the outline pixel itself shows), is not background
 	const float cutPixels = -dot(contourVector.xy, outward);
 	if (cutPixels < 1.0 || !SSDMSilhouette::InRenderArea(behind) ||
 		SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(behind), SceneDepth[behind]), basePoint, normal))
 		return grey;
 	const uint length = (uint)min(round(cutPixels), (float)min(MaxSilhouettePixels, 63u));
-	const int2 firstMirror = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
 	if (SSDMSilhouette::CutIsThin(SceneDepth, pixel, outward, length, basePoint.z, outlineGap, basePoint, normal) ||
-		!SSDMSilhouette::InRenderArea(firstMirror) || !IsBackground(firstMirror, basePoint.z, outlineGap))
+		!IsBackground(behind, basePoint.z, outlineGap))
 		return grey;
 	return float3(lerp(0.35, 1.0, saturate(cutPixels / range)), 0.0, 0.0);
 }

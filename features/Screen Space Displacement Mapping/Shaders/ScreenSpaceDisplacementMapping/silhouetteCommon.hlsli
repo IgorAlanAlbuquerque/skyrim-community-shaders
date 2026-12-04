@@ -428,18 +428,20 @@ namespace SSDMSilhouette
 	}
 
 	/**
-	 * Whether a joint's cut of `length` pixels would leave the object (spec 007 R5 thin guard): walking inwards
-	 * from the outline, a pixel outside the render area, or a depth jump larger than `outlineGap` between
-	 * consecutive pixels onto a point off the outline's plane (`basePoint`, `normal`), means the object ends (it is
-	 * thinner than the cut) or something nearer covers it, so the cut is skipped rather than splitting a pole or a
-	 * trim. Consecutive pixels are compared, not each with the outline, so a surface seen at a grazing angle, whose
-	 * depth changes steadily, is not mistaken for an end; a jump that stays on the outline's plane (a wall seen
-	 * along its length, whose steps outgrow any gap) is not one either (ContinuesPlane).
+	 * Whether a joint's cut of `length` pixels would leave the object (spec 007 R5 thin guard). The cut covers the
+	 * outline pixel and `length - 1` pixels inwards, so the guard walks `length` pixels inwards from the outline:
+	 * the cut's inner pixels and one past its inner edge, which must still be the object. A pixel outside the
+	 * render area, or a depth jump larger than `outlineGap` between consecutive pixels onto a point off the
+	 * outline's plane (`basePoint`, `normal`), means the object ends (it is thinner than the cut) or something
+	 * nearer covers it, so the cut is skipped rather than splitting a pole or a trim. Consecutive pixels are
+	 * compared, not each with the outline, so a surface seen at a grazing angle, whose depth changes steadily, is
+	 * not mistaken for an end; a jump that stays on the outline's plane (a wall seen along its length, whose steps
+	 * outgrow any gap) is not one either (ContinuesPlane).
 	 */
 	bool CutIsThin(Texture2D<float> sceneDepth, int2 pixel, float2 direction, uint length, float centerDepth, float outlineGap, float3 basePoint, float3 normal)
 	{
 		float previousDepth = centerDepth;
-		[loop] for (uint j = 1; j <= length + 1; ++j)
+		[loop] for (uint j = 1; j <= length; ++j)
 		{
 			const int2 inside = PixelAlong(pixel, -direction, float(j));
 			if (!InRenderArea(inside))

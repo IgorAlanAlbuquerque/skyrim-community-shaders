@@ -31,14 +31,15 @@
 // it to that fraction of the pixel and far relief fades in continuously
 // (SSDMSilhouette::SubPixelClaimProbability).
 //
-// Cuts claim the object's own pixels inwards along the outline's normal, by the contour's part across it,
-// pointing at the background pixel mirrored across the outline, which is what lies behind the object there;
-// cut claims carry a flag that sorts them after every extension, so a nearer object's extension over the
-// same pixel wins. A cut is skipped when the object ends, or something nearer covers it, within the cut's
-// length (a pole or a trim is never split), and stops where the mirrored pixel is not background. It is also
-// skipped when the background past the joint is the joint's own surface farther on
-// (SSDMSilhouette::ContinuesPlane): joints cut a wall seen along its length at its far edge, where it meets
-// what lies beyond, but never across its face.
+// Cuts claim the object's own pixels inwards along the outline's normal, from the outline pixel itself, by the
+// contour's part across it, as far from the boundary as a stone's extension reaches outwards. Each points at
+// the background pixel mirrored across the outline (the outline pixel at the first background pixel past it,
+// each next pixel one farther), which is what lies behind the object there; cut claims carry a flag that
+// sorts them after every extension, so a nearer object's extension over the same pixel wins. A cut is skipped
+// when the object ends, or something nearer covers it, within the cut's length (a pole or a trim is never
+// split), and stops where the mirrored pixel is not background. It is also skipped when the background past
+// the joint is the joint's own surface farther on (SSDMSilhouette::ContinuesPlane): joints cut a wall seen
+// along its length at its far edge, where it meets what lies beyond, but never across its face.
 
 #include "Common/Random.hlsli"
 #include "ScreenSpaceDisplacementMapping/silhouetteCommon.hlsli"
@@ -147,8 +148,8 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 			lastB = targetB;
 		}
 	} else {
-		// Joint: cut inwards by the contour vector's part across the outline, showing the background mirrored
-		// across it. A sub-pixel cut has no stable source and is skipped.
+		// Joint: cut inwards from the outline pixel itself by the contour vector's part across the outline,
+		// showing the background mirrored across it. A sub-pixel cut has no stable source and is skipped.
 		const float cutPixels = -dot(contourVector.xy, outward);
 		if (cutPixels < 1.0)
 			return;
@@ -161,11 +162,16 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 		if (SSDMSilhouette::CutIsThin(SceneDepth, source, outward, length, basePoint.z, outlineGap, basePoint, normal))
 			return;
 
-		int2 last = source;
-		[loop] for (uint k = 1; k <= length; ++k)
+		// The outline pixel shows `behind`, and each next pixel inwards the background one pixel farther past it,
+		// so the cut covers `length` pixels from the boundary between object and background, as a stone's
+		// extension does outwards. `last` starts outside the render area, where no target lies (CutIsThin skips a
+		// cut that would leave it), so the outline pixel is not skipped as a repeat.
+		const float mirrorStart = all(behind == first) ? 1.0 : 2.0;
+		int2 last = int2(-1, -1);
+		[loop] for (uint k = 0; k < length; ++k)
 		{
 			const int2 target = SSDMSilhouette::PixelAlong(source, -outward, float(k));
-			const int2 mirror = SSDMSilhouette::PixelAlong(source, outward, float(k + 1));
+			const int2 mirror = SSDMSilhouette::PixelAlong(source, outward, float(k) + mirrorStart);
 			if (all(target == last))
 				continue;
 			last = target;
