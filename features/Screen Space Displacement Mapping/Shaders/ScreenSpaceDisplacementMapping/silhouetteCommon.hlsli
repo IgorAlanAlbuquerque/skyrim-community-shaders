@@ -121,19 +121,58 @@ namespace SSDMSilhouette
 		return int2(floor(float2(pixel) + direction * steps + 0.5));
 	}
 
-	// Steepest surface, as the tangent of the angle between its normal and the line of sight, whose
-	// neighbouring pixels still count as one surface (about 7 degrees from the line of sight)
+	// Steepest surface, as the tangent of the angle between its normal and the line of sight, whose neighbouring
+	// pixels count as one surface by the size of their depth step alone (about 7 degrees from the line of sight);
+	// steeper surfaces must pass PlanarSide
 	static const float kSurfaceSlopeLimit = 8.0;
 
+	// Largest change of the raw-depth step between two consecutive pixels, as a fraction of the step, for three
+	// pixels to count as one plane (PlanarSide)
+	static const float kPlanarityTolerance = 0.125;
+	// Absolute allowance on that change for depth quantization: about 4 steps of a 24-bit depth buffer
+	static const float kPlanarityEpsilon = 1.0 / 4194304.0;
+	// Allowance, per game unit of distance from an outline point, for the error of a normal rebuilt from depth
+	// (about 1.8 degrees, ContinuesPlane)
+	static const float kPlaneSlack = 1.0 / 32.0;
+
 	/**
-	 * Geometric normal from depth: per axis, the neighbour on the same surface (smaller depth step) wins.
-	 * Returns false when an axis has no neighbour on the surface (both cross a depth discontinuity), which
-	 * happens on thin or strongly curved geometry; extruding there would follow a meaningless direction.
+	 * Whether `pixel` and the next two pixels towards `side` lie on one plane, however steeply it is seen.
 	 *
-	 * Neighbours on one plane differ in depth by about the pixel's width times the tangent of the surface's
-	 * angle to the line of sight, which grows with distance and at the grazing angles where silhouettes show.
-	 * The same-surface tolerance therefore follows the pixel's width (up to kSurfaceSlopeLimit), with the
-	 * Outline Depth Gap as its minimum, so distant surfaces seen in profile are still recognised.
+	 * Under a perspective projection the raw device depth of a plane is an affine function of the screen
+	 * position, so on one plane the raw-depth steps between consecutive pixels are equal up to quantization, at
+	 * any angle and any distance. A depth discontinuity, a structure narrower than two pixels or a strongly
+	 * curved surface changes the step by far more than kPlanarityTolerance of it. False when either pixel lies
+	 * outside the render area or is sky.
+	 */
+	bool PlanarSide(Texture2D<float> sceneDepth, int2 pixel, int2 side)
+	{
+		const int2 next = pixel + side;
+		const int2 beyond = pixel + 2 * side;
+		if (!InRenderArea(next) || !InRenderArea(beyond))
+			return false;
+		const float r0 = sceneDepth[pixel];
+		const float r1 = sceneDepth[next];
+		const float r2 = sceneDepth[beyond];
+		if (max(r0, max(r1, r2)) >= 1.0)
+			return false;
+		return abs(r2 - 2.0 * r1 + r0) <= kPlanarityTolerance * abs(r1 - r0) + kPlanarityEpsilon;
+	}
+
+	/**
+	 * Geometric normal from depth. Per axis, a side (the neighbour one pixel away) is accepted when it lies on the
+	 * pixel's surface, and of the accepted sides the one with the smaller depth step wins. Returns false when an
+	 * axis has no accepted side: the pixel sits on a structure thinner than two pixels, on strongly curved
+	 * geometry, or at a depth discontinuity on both sides, where extruding would follow a meaningless direction.
+	 *
+	 * Neighbours on one plane differ in depth by about the pixel's width times the tangent of the surface's angle
+	 * to the line of sight, which grows with distance and without bound as the surface turns edge-on. A side is
+	 * accepted:
+	 * - when its step is at most kSurfaceSlopeLimit pixel widths, with the Outline Depth Gap as its minimum, so
+	 *   distant surfaces seen at an angle are recognised;
+	 * - when both sides of the axis fail that, if it and the pixel beyond it continue the pixel's plane
+	 *   (PlanarSide). This keeps a wall seen within about 7 degrees of its plane, such as the far stretch of a
+	 *   corridor wall at any distance, and a normal built from neighbours on the true plane is exact however long
+	 *   the step. Only those pixels read the extra depths.
 	 */
 	bool ReconstructNormal(Texture2D<float> sceneDepth, int2 pixel, float3 center, out float3 normal)
 	{
@@ -149,8 +188,25 @@ namespace SSDMSilhouette
 		const float stepDown = abs(down.z - center.z);
 		const float stepUp = abs(center.z - up.z);
 
-		const float3 dx = stepRight < stepLeft ? right - center : center - left;
-		const float3 dy = stepDown < stepUp ? down - center : center - up;
+		bool rightOn = stepRight <= sameSurface;
+		bool leftOn = stepLeft <= sameSurface;
+		bool downOn = stepDown <= sameSurface;
+		bool upOn = stepUp <= sameSurface;
+		[branch] if (!rightOn && !leftOn)
+		{
+			rightOn = PlanarSide(sceneDepth, pixel, int2(1, 0));
+			leftOn = PlanarSide(sceneDepth, pixel, int2(-1, 0));
+		}
+		[branch] if (!downOn && !upOn)
+		{
+			downOn = PlanarSide(sceneDepth, pixel, int2(0, 1));
+			upOn = PlanarSide(sceneDepth, pixel, int2(0, -1));
+		}
+
+		const bool useRight = rightOn && (!leftOn || stepRight < stepLeft);
+		const bool useDown = downOn && (!upOn || stepDown < stepUp);
+		const float3 dx = useRight ? right - center : center - left;
+		const float3 dy = useDown ? down - center : center - up;
 
 		const float3 crossed = cross(dy, dx);
 		const float crossedLength = length(crossed);
@@ -158,7 +214,7 @@ namespace SSDMSilhouette
 		normal = crossedLength > 1e-6 ? crossed / crossedLength : normalize(-center);
 		normal = dot(normal, -center) < 0.0 ? -normal : normal;
 
-		return min(stepRight, stepLeft) <= sameSurface && min(stepDown, stepUp) <= sameSurface;
+		return (rightOn || leftOn) && (downOn || upOn);
 	}
 
 	/**
@@ -360,13 +416,27 @@ namespace SSDMSilhouette
 	}
 
 	/**
-	 * Whether a joint's cut of `length` pixels would leave the object (spec 007 R5 thin guard): walking inwards
-	 * from the outline, a pixel outside the render area or a depth jump larger than `outlineGap` between
-	 * consecutive pixels means the object ends (it is thinner than the cut) or something nearer covers it, so
-	 * the cut is skipped rather than splitting a pole or a trim. Consecutive pixels are compared, not each with
-	 * the outline, so a surface seen at a grazing angle, whose depth changes steadily, is not mistaken for an end.
+	 * Whether a position rebuilt from the depth buffer is the outline's own surface continuing (a wall seen along its
+	 * length, whose farther stretch lies past the outline by depth alone) rather than something past the surface's
+	 * end. It lies within kStackMinOffset of the Outline Depth Gap of the plane through `basePoint` with `normal`,
+	 * plus kPlaneSlack per game unit of distance from `basePoint` for the error of a normal rebuilt from depth.
 	 */
-	bool CutIsThin(Texture2D<float> sceneDepth, int2 pixel, float2 direction, uint length, float centerDepth, float outlineGap)
+	bool ContinuesPlane(float3 position, float3 basePoint, float3 normal)
+	{
+		const float3 offset = position - basePoint;
+		return abs(dot(offset, normal)) <= max(kStackMinOffset * EdgeThresholdMin, kPlaneSlack * length(offset));
+	}
+
+	/**
+	 * Whether a joint's cut of `length` pixels would leave the object (spec 007 R5 thin guard): walking inwards
+	 * from the outline, a pixel outside the render area, or a depth jump larger than `outlineGap` between
+	 * consecutive pixels onto a point off the outline's plane (`basePoint`, `normal`), means the object ends (it is
+	 * thinner than the cut) or something nearer covers it, so the cut is skipped rather than splitting a pole or a
+	 * trim. Consecutive pixels are compared, not each with the outline, so a surface seen at a grazing angle, whose
+	 * depth changes steadily, is not mistaken for an end; a jump that stays on the outline's plane (a wall seen
+	 * along its length, whose steps outgrow any gap) is not one either (ContinuesPlane).
+	 */
+	bool CutIsThin(Texture2D<float> sceneDepth, int2 pixel, float2 direction, uint length, float centerDepth, float outlineGap, float3 basePoint, float3 normal)
 	{
 		float previousDepth = centerDepth;
 		[loop] for (uint j = 1; j <= length + 1; ++j)
@@ -374,10 +444,10 @@ namespace SSDMSilhouette
 			const int2 inside = PixelAlong(pixel, -direction, float(j));
 			if (!InRenderArea(inside))
 				return true;
-			const float depth = ViewDepth(sceneDepth, inside);
-			if (abs(depth - previousDepth) > outlineGap)
+			const float3 position = ViewPosition(float2(inside), sceneDepth[inside]);
+			if (abs(position.z - previousDepth) > outlineGap && !ContinuesPlane(position, basePoint, normal))
 				return true;
-			previousDepth = depth;
+			previousDepth = position.z;
 		}
 		return false;
 	}
@@ -394,8 +464,11 @@ namespace SSDMSilhouette
 
 	/**
 	 * Smallest depth jump that marks a joint's outline (spec 007 R2): StoneOutlineGap, and never less than the
-	 * depth step between neighbours of one surface seen at a grazing angle (kSurfaceSlopeLimit pixel widths),
-	 * so a wall seen along its length is not taken for a row of outlines to cut into.
+	 * depth step between neighbours of one surface seen at a grazing angle (kSurfaceSlopeLimit pixel widths), so
+	 * a wall seen at a moderate angle is not taken for a row of outlines. Seen within about 7 degrees of its
+	 * plane, a wall's steps outgrow this gap and its joint pixels do form outlines; the scatter keeps those from
+	 * cutting across the wall's face by the plane rule (ContinuesPlane: their background is the same wall
+	 * farther on), so they cut only at the wall's far edge.
 	 */
 	float OutlineGap(float contourHeight, float footprint)
 	{

@@ -17,8 +17,10 @@
 //   stone extends, red where a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by
 //   the claim probability of a far sub-pixel stone; grey where the scatter claims nothing there: a stone
 //   skipped as a stacked sheet, shorter than half a pixel near the camera, or whose column covers nothing past
-//   the outline, a cut skipped as sub-pixel, through a thin structure or with no background to mirror; other
-//   relief pixels dim green or red.
+//   the outline, a cut skipped as sub-pixel, through a thin structure, with no background to mirror, or as a
+//   joint on a wall seen along its length (its background is the same surface farther on); blue where the
+//   outline's orientation cannot be trusted (thin, strongly curved, or cut off on both sides), so the scatter
+//   leaves it; other relief pixels dim green or red.
 // Mode 4, signed region relief, dilated to its diagonal neighbours (Masks2.z while ReliefDebug is set),
 //   brightness = |relief| / VisualRange, in game units: yellow for raised regions and blue for sunken ones
 //   below ReliefThreshold; green for raised regions (stones) and red for sunken ones (joints) that pass it,
@@ -97,21 +99,24 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	// its length; joints keep the grazing-surface tolerance so they only cut where the object really ends
 	float outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
 	float2 outward;
-	float3 normal;
-	if (!SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward) ||
-		!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
+	if (!SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward))
 		return dim;
+	// An outline the scatter leaves because its surface's orientation cannot be rebuilt from depth
+	float3 normal;
+	if (!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
+		return float3(0.0, 0.45, 1.0);
 	contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, pixel, contour, basePoint.z, footprint, outward, outlineGap);
 	outlineGap = contour > 0.0 ? SSDMSilhouette::StoneOutlineGap(contour) : SSDMSilhouette::OutlineGap(contour, footprint);
 	const float delta = SSDMSilhouette::ContourPixels(contour, footprint);
 	const float3 contourVector = SSDMSilhouette::ContourVector(pixel, basePoint, normal, contour, delta, outward);
 	const float range = max(VisualRange * 8.0, 1e-3);
+	// The first background pixel across the outline (one or two out), as the scatter takes it
+	const int2 first = SSDMSilhouette::PixelAlong(pixel, outward, 1.0);
+	const int2 second = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
+	const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
 
 	if (delta > 0.0) {
-		// Stacked-sheet test on the first background pixel across the outline (one or two out), then the walk
-		const int2 first = SSDMSilhouette::PixelAlong(pixel, outward, 1.0);
-		const int2 second = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
-		const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
+		// Stacked-sheet test on the pixel behind the outline, then the walk
 		if (!SSDMSilhouette::InRenderArea(behind) || SSDMSilhouette::IsStackedSheet(SceneDepth, behind, basePoint, normal, contour))
 			return grey;
 		const float reach = length(contourVector.xy);
@@ -127,12 +132,16 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 		return float3(0.0, lerp(0.35, 1.0, saturate(reach / range)) * claimProbability, 0.0);
 	}
 
-	// The cut claims nothing when it is sub-pixel, would split a thin structure, or its first mirrored pixel
-	// (two out) is off screen or not background
+	// The cut claims nothing when it is sub-pixel, lies on a wall's face (the pixel behind it is the same surface
+	// farther on), would split a thin structure, or its first mirrored pixel (two out) is off screen or not
+	// background
 	const float cutPixels = -dot(contourVector.xy, outward);
+	if (cutPixels < 1.0 || !SSDMSilhouette::InRenderArea(behind) ||
+		SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(behind), SceneDepth[behind]), basePoint, normal))
+		return grey;
 	const uint length = (uint)min(round(cutPixels), (float)min(MaxSilhouettePixels, 63u));
 	const int2 firstMirror = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
-	if (cutPixels < 1.0 || SSDMSilhouette::CutIsThin(SceneDepth, pixel, outward, length, basePoint.z, outlineGap) ||
+	if (SSDMSilhouette::CutIsThin(SceneDepth, pixel, outward, length, basePoint.z, outlineGap, basePoint, normal) ||
 		!SSDMSilhouette::InRenderArea(firstMirror) || !IsBackground(firstMirror, basePoint.z, outlineGap))
 		return grey;
 	return float3(lerp(0.35, 1.0, saturate(cutPixels / range)), 0.0, 0.0);

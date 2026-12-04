@@ -4,10 +4,13 @@
 // (Masks2.z), averaged with its neighbours ±1 and ±2 pixels along the outline on the same surface and side
 // (SSDMSilhouette::SmoothedContour), at most C over the width of one pixel at its depth; its direction comes
 // from the background in its 5x5 neighbourhood, so a stone extends as one block of one length and direction.
-// Stones (C > 0) extend it outwards, joints (C < 0) cut it inwards. Interior pixels never reach the outline, so joints stay where the mesh puts them or
-// recess, and an outline is never raised as a whole. For stones, the farther stretch of a wall seen along its
-// length counts as past the outline, so each stone covers the wall behind it as it would in reality; joints
-// cut only where the object really ends. The movement follows where the relief column really points on
+// Stones (C > 0) extend it outwards, joints (C < 0) cut it inwards. Interior pixels never reach the outline,
+// so joints stay where the mesh puts them or recess, and an outline is never raised as a whole. For stones,
+// the farther stretch of a wall seen along its length counts as past the outline, so each stone covers the
+// wall behind it as it would in reality; joints cut only where the object really ends. An outline pixel acts
+// only where its surface's orientation can be rebuilt from depth: on surfaces seen at moderate angles by the
+// depth step to its neighbours, and on a plane seen edge-on, at any angle and distance, by the plane its
+// neighbours continue (SSDMSilhouette::PlanarSide), so a corridor wall extends all along its length. The movement follows where the relief column really points on
 // screen, blended towards the outline's normal as the surface turns to face the camera
 // (SSDMSilhouette::ContourVector): on a wall seen at an angle or receding into the screen a stone moves as its
 // real relief column does, keeping its slant and shape, while on surfaces seen head-on the visible face's
@@ -32,7 +35,10 @@
 // pointing at the background pixel mirrored across the outline, which is what lies behind the object there;
 // cut claims carry a flag that sorts them after every extension, so a nearer object's extension over the
 // same pixel wins. A cut is skipped when the object ends, or something nearer covers it, within the cut's
-// length (a pole or a trim is never split), and stops where the mirrored pixel is not background.
+// length (a pole or a trim is never split), and stops where the mirrored pixel is not background. It is also
+// skipped when the background past the joint is the joint's own surface farther on
+// (SSDMSilhouette::ContinuesPlane): joints cut a wall seen along its length at its far edge, where it meets
+// what lies beyond, but never across its face.
 
 #include "Common/Random.hlsli"
 #include "ScreenSpaceDisplacementMapping/silhouetteCommon.hlsli"
@@ -89,13 +95,15 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 	const float delta = SSDMSilhouette::ContourPixels(contour, footprint);
 	const float3 contourVector = SSDMSilhouette::ContourVector(source, basePoint, normal, contour, delta, outward);
 
+	// What lies just past the outline: the first background pixel, one or two out along the outline's normal
+	const int2 first = SSDMSilhouette::PixelAlong(source, outward, 1.0);
+	const int2 second = SSDMSilhouette::PixelAlong(source, outward, 2.0);
+	const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
+
 	uint previous;
 	if (delta > 0.0) {
 		// Stone: extend outwards along where its relief points on screen, unless a parallel sheet lies right
 		// behind the outline
-		const int2 first = SSDMSilhouette::PixelAlong(source, outward, 1.0);
-		const int2 second = SSDMSilhouette::PixelAlong(source, outward, 2.0);
-		const int2 behind = IsBackground(first, basePoint.z, outlineGap) ? first : second;
 		if (!SSDMSilhouette::InRenderArea(behind) || SSDMSilhouette::IsStackedSheet(SceneDepth, behind, basePoint, normal, contour))
 			return;
 
@@ -144,8 +152,13 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 		const float cutPixels = -dot(contourVector.xy, outward);
 		if (cutPixels < 1.0)
 			return;
+		// A joint whose background is its own surface farther on (a wall seen along its length) is on the wall's
+		// face, not at its end, and never cuts
+		if (!SSDMSilhouette::InRenderArea(behind) ||
+			SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(behind), SceneDepth[behind]), basePoint, normal))
+			return;
 		const uint length = (uint)min(round(cutPixels), (float)min(MaxSilhouettePixels, 63u));
-		if (SSDMSilhouette::CutIsThin(SceneDepth, source, outward, length, basePoint.z, outlineGap))
+		if (SSDMSilhouette::CutIsThin(SceneDepth, source, outward, length, basePoint.z, outlineGap, basePoint, normal))
 			return;
 
 		int2 last = source;
