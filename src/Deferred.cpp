@@ -462,6 +462,8 @@ void Deferred::DeferredPasses()
 	auto& ssdm = globals::features::screenSpaceDisplacementMapping;
 	ssdm.DrawSilhouettes();
 	ssdm.DrawDebugView();
+	// The silhouettes' depth goes in after the debug view, which reads the depth the scatter saw
+	ssdm.WriteSilhouetteDepth();
 
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
