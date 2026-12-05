@@ -365,8 +365,22 @@ void CalculateGI(
 	float2 normalSample = FULLRES_LOAD(srcNormal, pxCoord, uv * OUT_FRAME_SCALE, samplerLinearClamp);
 	float3 viewspaceNormal = GBuffer::DecodeNormal(normalSample);
 
+	// The reprojection (radianceDisocc.cs.hlsl) compares against READ_DEPTH, so history keeps the mip depth
 	half2 encodedWorldNormal = GBuffer::EncodeNormal(ViewToWorldVector(viewspaceNormal, FrameBuffer::CameraViewInverse));
 	outPrevGeo[pxCoord] = half3(viewspaceZ, encodedWorldNormal);
+
+#if defined(HALF_RES) || defined(QUARTER_RES)
+	// While SSDM's parallax offset is in the working depth, shade at the render pixel of this pixel's block nearest
+	// the block centre, read from mip 0: the mip average of the block blends a 1-3 pixel joint with the stone
+	// beside it, so the shaded point would sit between them and see no step. Samples keep their mips.
+	// Mirrored by SSDM debugView mode 5 (SSGI Relief)
+	[branch] if (SSDMDepthScale > 0.0 || SSDMDepthTest != 0)
+	{
+		const uint2 centrePx = pxCoord * (1u << RES_MIP) + ((1u << RES_MIP) >> 1);
+		viewspaceZ = srcWorkingDepth.Load(int3(centrePx, 0));
+		uv = (centrePx + 0.5) * RcpFrameDim;
+	}
+#endif
 
 	// Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
 	viewspaceZ *= 0.99920h;  // this is good for FP16 depth buffer

@@ -29,8 +29,9 @@
 //   below ReliefThreshold; green for raised regions (stones) and red for sunken ones (joints) that pass it,
 //   so the pack-independent decision can be read.
 // Mode 5, SSGI relief: the depth offset as Screen Space GI applies it at its working resolution, coloured as mode 0:
-//   clamp(Masks2.y * Depth Scale, +-Max Depth Offset), averaged over the 2^m x 2^m render-pixel block SSGI's mip m
-//   reads (m = 0 full, 1 half, 2 quarter resolution); black while "Apply to Screen Space GI" is inactive.
+//   clamp(Masks2.y * Depth Scale, +-Max Depth Offset) at the render pixel nearest the centre of the 2^m x 2^m block
+//   one SSGI pixel shades (m = 0 full, 1 half, 2 quarter resolution), repeated over the block; black while
+//   "Apply to Screen Space GI" is inactive.
 
 #include "ScreenSpaceDisplacementMapping/silhouetteCommon.hlsli"
 
@@ -205,19 +206,15 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 		else
 			color = relief > 0.0 ? float3(0.0, lerp(0.35, 1.0, intensity), 0.0) : float3(lerp(0.35, 1.0, intensity), 0.0, 0.0);
 	} else if (Mode == 5) {
-		// Mirrors ScreenSpaceGI/prefilterDepths.cs.hlsl: the offset per render pixel, then its LINEAR_FILTER mips,
-		// whose cascade of 2x2 averages is the mean over the block one texel of mip m covers
+		// Mirrors ScreenSpaceGI/prefilterDepths.cs.hlsl (the scaled, clamped offset per render pixel) and
+		// ScreenSpaceGI/gi.cs.hlsl's centre depth (mip 0 at the render pixel of the shaded pixel's block nearest
+		// the block centre): the offset each SSGI pixel shades at, repeated over its block
 		float offset = 0.0;
 		[branch] if (SSGIDepthScale > 0.0)
 		{
 			const uint size = 1u << SSGIBlockShift;
-			const uint2 origin = (dispatchID >> SSGIBlockShift) << SSGIBlockShift;
-			[loop] for (uint y = 0; y < size; ++y)
-			{
-				[loop] for (uint x = 0; x < size; ++x)
-					offset += clamp(Masks2Texture[origin + uint2(x, y)].y * SSGIDepthScale, -SSGIMaxDepthOffset, SSGIMaxDepthOffset);
-			}
-			offset /= float(size * size);
+			const uint2 centre = ((dispatchID >> SSGIBlockShift) << SSGIBlockShift) + (size >> 1);
+			offset = clamp(Masks2Texture[centre].y * SSGIDepthScale, -SSGIMaxDepthOffset, SSGIMaxDepthOffset);
 		}
 		const float intensity = saturate(abs(offset) / range);
 		color = offset < 0.0 ? float3(intensity, 0.0, 0.0) : float3(0.0, 0.0, intensity);

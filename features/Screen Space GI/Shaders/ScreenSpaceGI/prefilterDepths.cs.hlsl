@@ -92,7 +92,7 @@ groupshared float g_scratchDepths[8][8];
 	else if (SSDMDepthScale > 0.0)
 	{
 		// Move parallax-mapped pixels onto the relief they show, so AO and GI see it instead of the polygon.
-		// Mirrored by SSDM debugView mode 5 (SSGI Relief), together with DepthMIPFilter's LINEAR_FILTER average
+		// Mirrored by SSDM debugView mode 5 (SSGI Relief), together with gi.cs.hlsl's mip 0 centre depth
 		float4 offsets4 = srcSSDMDepthOffset.GatherGreen(samplerPointClamp, uv * frameScale);
 		offsets4 = clamp(offsets4 * SSDMDepthScale, -SSDMMaxDepthOffset, SSDMMaxDepthOffset);
 		depth0 = max(depth0 + offsets4.w, 0.0);

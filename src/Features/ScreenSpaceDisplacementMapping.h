@@ -178,7 +178,7 @@ struct ScreenSpaceDisplacementMapping : Feature
 
 	/** @brief Slider ranges, also used to sanitize loaded settings. */
 	static constexpr float kMinDepthScale = 0.0f;
-	static constexpr float kMaxDepthScale = 2.0f;
+	static constexpr float kMaxDepthScale = 8.0f;  // past 1 deepens shallow joints SSGI would miss
 	static constexpr float kMinMaxDepthOffset = 1.0f;
 	static constexpr float kMaxMaxDepthOffset = 128.0f;
 	static constexpr float kMinSilhouetteScale = 0.0f;

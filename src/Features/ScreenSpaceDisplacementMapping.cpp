@@ -106,7 +106,8 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_ssgi_depth_tooltip"),
 							  "Screen Space GI computes ambient occlusion and indirect lighting on the depth of the parallax relief "
-							  "instead of the flat polygon, so crevices between bricks and stones are occluded."));
+							  "instead of the flat polygon, so joints and crevices between bricks and stones darken. It shows mostly in "
+							  "shade and interiors: direct sunlight is not occluded by it."));
 	}
 
 	{
@@ -115,8 +116,8 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 		ImGui::SliderFloat(T(TKEY("depth_scale"), "Depth Scale"), &settings.DepthScale, kMinDepthScale, kMaxDepthScale, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("depth_scale_tooltip"),
-								  "How deep the relief looks to screen-space effects. 1 matches the parallax as rendered; "
-								  "0 turns the effect off."));
+								  "How deep the relief looks to Screen Space GI, from 0 to 8. 1 matches the parallax as rendered; higher "
+								  "values deepen shallow joints, up to Max Depth Offset; 0 turns the effect off."));
 		}
 
 		ImGui::SliderFloat(T(TKEY("max_depth_offset"), "Max Depth Offset"), &settings.MaxDepthOffset, kMinMaxDepthOffset, kMaxMaxDepthOffset, "%.1f", ImGuiSliderFlags_AlwaysClamp);
@@ -219,7 +220,7 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 		"Coverage: pixels silhouettes added to outlines (lit at their own position like the rest of the scene), cyan where they continue the surface's texture, magenta where they repeat the edge pixel because the surface to mirror turns away (or Edge is selected), violet where it lies outside the view, orange where a joint cuts in; red marks holes where the background shows between extensions, yellow pixels whose coverage changed since the last frame (with temporal AA, expected only along an extension's outer edge). "
 		"Contour: on outlines, green where a stone extends, red where a joint cuts in, grey where either was skipped (a sheet just behind, a stone under half a pixel near the camera, a thin structure, no background to show, or a joint on a wall seen along its length), blue where the surface's orientation cannot be trusted (thin, curved or cut off on both sides). "
 		"Relief: how far each region stands out (yellow) or sinks (blue), in game units (Visual Range = full brightness), counting its neighbours a few texels away so a stone's edge shows its centre's colour; green for stones and red for joints that pass Relief Threshold. While shown, silhouettes are paused: the relief takes the place of their contour height. "
-		"SSGI Relief: the depth offset as Screen Space GI applies it at its own resolution (Depth Scale, Max Depth Offset, averaged over the pixels one SSGI pixel covers), coloured like Depth Offset; black while Apply to Screen Space GI is inactive."));
+		"SSGI Relief: the depth offset as Screen Space GI applies it at its own resolution (Depth Scale, Max Depth Offset, at the pixel each SSGI pixel shades from, repeated over the pixels it covers), coloured like Depth Offset; black while Apply to Screen Space GI is inactive."));
 
 	ImGui::Checkbox(T(TKEY("show_depth_offset"), "Show Depth Offset"), &showDebugView);
 	const char* channels[] = { T(TKEY("debug_channel_depth_offset"), "Depth Offset"), T(TKEY("debug_channel_protrusion"), "Protrusion"),
