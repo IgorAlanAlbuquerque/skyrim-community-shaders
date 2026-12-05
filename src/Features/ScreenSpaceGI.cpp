@@ -757,6 +757,15 @@ void ScreenSpaceGI::UpdateSB()
 		const bool useSSDMDepth = ssdm.IsSSGIDepthActive();
 		data.SSDMDepthScale = useSSDMDepth ? ssdm.settings.DepthScale : 0.0f;
 		data.SSDMMaxDepthOffset = ssdm.settings.MaxDepthOffset;
+		data.SSDMDepthTest = ssdm.GetSSGIDepthTest();
+
+		// The accumulated AO and GI were computed on the old working depth; without a reset a new offset
+		// would fade in over MaxAccumFrames instead of showing at once
+		if (data.SSDMDepthScale != lastSSDMDepthScale || data.SSDMMaxDepthOffset != lastSSDMMaxDepthOffset || data.SSDMDepthTest != lastSSDMDepthTest)
+			queuedResetHistory = true;
+		lastSSDMDepthScale = data.SSDMDepthScale;
+		lastSSDMMaxDepthOffset = data.SSDMMaxDepthOffset;
+		lastSSDMDepthTest = data.SSDMDepthTest;
 	}
 
 	ssgiCB->Update(data);
@@ -792,20 +801,21 @@ void ScreenSpaceGI::DrawSSGI()
 	uint inputAoTexIdx = lastFrameAoTexIdx;
 	uint inputGITexIdx = lastFrameGITexIdx;
 
-	// Zeroing the accumulation count drives the denoiser's lerp factor to 1, dropping stale
-	// history in one frame instead of fading it over MaxAccumFrames.
-	if (queuedResetHistory.exchange(false)) {
-		FLOAT clr[4] = { 0.f, 0.f, 0.f, 0.f };
-		for (auto& tex : texAccumFrames)
-			context->ClearUnorderedAccessViewFloat(tex->uav.get(), clr);
-	}
-
 	//////////////////////////////////////////////////////
 
 	if (recompileFlag)
 		ClearShaderCache();
 
 	UpdateSB();
+
+	// Zeroing the accumulation count drives the denoiser's lerp factor to 1, dropping stale
+	// history in one frame instead of fading it over MaxAccumFrames. Checked after UpdateSB, which
+	// queues a reset when the SSDM depth values change, so the reset applies to this frame.
+	if (queuedResetHistory.exchange(false)) {
+		FLOAT clr[4] = { 0.f, 0.f, 0.f, 0.f };
+		for (auto& tex : texAccumFrames)
+			context->ClearUnorderedAccessViewFloat(tex->uav.get(), clr);
+	}
 
 	//////////////////////////////////////////////////////
 
@@ -845,8 +855,10 @@ void ScreenSpaceGI::DrawSSGI()
 		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Depths");
 
 		srvs.at(0) = Util::GetCurrentSceneDepthSRV();
-		// Parallax depth offset for the prefilter; only read when UpdateSB enabled it
-		if (globals::features::screenSpaceDisplacementMapping.IsSSGIDepthActive())
+		// Parallax depth offset for the prefilter: read when UpdateSB enabled it, and by SSDM's Amplified depth
+		// test, which runs even with the option off
+		const auto& ssdm = globals::features::screenSpaceDisplacementMapping;
+		if (ssdm.IsSSGIDepthActive() || ssdm.GetSSGIDepthTest() == 1)
 			srvs.at(1) = rts[MASKS2].SRV;
 		for (int i = 0; i < 5; ++i)
 			uavs.at(i) = uavWorkingDepth[i].get();

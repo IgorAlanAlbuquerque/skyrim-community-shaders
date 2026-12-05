@@ -61,7 +61,8 @@ cbuffer SSGICB : register(b1)
 
 	float BlurRadius;
 	float DistanceNormalisation;
-	float2 pad;
+	uint SSDMDepthTest;  // 0 off, 1 amplified, 2 pattern: SSDM's Debug-only SSGI depth test
+	float pad;
 };
 
 float ResolveAO(float x)

@@ -139,8 +139,9 @@ public:
 
 		float BlurRadius;
 		float DistanceNormalisation;
+		uint SSDMDepthTest;  // 0 off, 1 amplified, 2 pattern: SSDM's Debug-only SSGI depth test
 
-		float2 pad;
+		float pad;
 	};
 	STATIC_ASSERT_ALIGNAS_16(SSGICB);
 	eastl::unique_ptr<ConstantBuffer> ssgiCB;
@@ -183,4 +184,10 @@ public:
 	winrt::com_ptr<ID3D11ComputeShader> giCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> blurCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> upsampleCompute = nullptr;
+
+private:
+	// SSDM values UpdateSB last wrote to SSGICB; a change resets the history so the new depth shows at once
+	float lastSSDMDepthScale = 0.0f;
+	float lastSSDMMaxDepthOffset = 0.0f;
+	uint lastSSDMDepthTest = 0;
 };

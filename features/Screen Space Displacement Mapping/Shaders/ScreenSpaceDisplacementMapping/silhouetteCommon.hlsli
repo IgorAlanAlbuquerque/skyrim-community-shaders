@@ -1,7 +1,7 @@
 #ifndef SSDM_SILHOUETTE_COMMON_HLSLI
 #define SSDM_SILHOUETTE_COMMON_HLSLI
 
-// Shared by silhouetteScatter.cs.hlsl, silhouetteResolve.cs.hlsl, silhouetteDepth.ps.hlsl and debugView.cs.hlsl. Pixel
+// Shared by silhouetteScatter.cs.hlsl, silhouetteGather.cs.hlsl, silhouetteWrite.hlsl and debugView.cs.hlsl. Pixel
 // coordinates are buffer pixels of the dynamic-resolution render area, addressed like DeferredCompositeCS.
 
 #include "Common/FrameBuffer.hlsli"
@@ -17,9 +17,10 @@ cbuffer SilhouetteCB : register(b0)
 	float DepthBias;
 	float MaxDistance;
 	float FadeRange;
-	uint TextureSource;  // kTextureSourceMirrored or kTextureSourceEdge
-	float StackGap;      // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
-	float3 pad1;
+	uint TextureSource;       // kTextureSourceMirrored or kTextureSourceEdge
+	float StackGap;           // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
+	uint MovedPixelCapacity;  // entries the moved-pixel list holds; the write culls entries at or past it
+	float2 WriteTargetSize;   // main depth texture's size in pixels, the write pass's viewport
 };
 
 namespace SSDMSilhouette
@@ -624,9 +625,9 @@ namespace SSDMSilhouette
 	 *
 	 * Mirrored: the pixel at the same distance inside the outline as `target` lies outside it,
 	 * s = source + (source - target), so the extension continues the surface's own texture at 1:1 density.
-	 * It is used when it is inside the render area and on the plane of `source`'s surface. The colour is read
-	 * from the main copy taken before the scatter, so a mirror claimed by another extension still shows what
-	 * the scene drew there: on a surface seen along its length, nearer stones extend over the mirror, which is
+	 * It is used when it is inside the render area and on the plane of `source`'s surface. The gather reads
+	 * its values before anything is moved, so a mirror claimed by another extension still shows what the scene
+	 * drew there: on a surface seen along its length, nearer stones extend over the mirror, which is
 	 * still this stone's surface. The plane test refuses background and other objects; rather than a view-depth
 	 * difference, it keeps working on surfaces seen at grazing angles, where depth changes quickly along the
 	 * surface, and it allows kPlaneSlack per game unit of distance for the error of a normal rebuilt from depth,
@@ -651,6 +652,92 @@ namespace SSDMSilhouette
 			reason = abs(dot(offset, normal)) <= threshold ? kColourMirrored : kColourOffPlane;
 		}
 		return reason == kColourMirrored ? mirror : source;
+	}
+
+	/**
+	 * One pixel the silhouettes move this frame, 56 bytes: appended by silhouetteGather.cs.hlsl from the unmoved
+	 * G-buffer and written back by silhouetteWrite.hlsl. Every field round-trips exactly to its target's format:
+	 * a: target pixel (x low 16 bits, y high), device depth (asuint), Main RG and BA (fp16 pairs)
+	 * b: motion vector (fp16 pair), normal/roughness and albedo (10:10:10:2 unorm bits), specular RG
+	 * c: specular B, reflectance RG, reflectance B, Masks RG (R11G11B10 floats are exact in fp16)
+	 * d: Masks B, Masks2 .x and .w (.y and .z are written back as 0)
+	 */
+	struct MovedPixel
+	{
+		uint4 a;
+		uint4 b;
+		uint4 c;
+		uint2 d;
+	};
+
+	/// The values a moved pixel takes, unpacked
+	struct MovedPixelValues
+	{
+		uint2 target;
+		float depth;
+		float4 main;
+		float2 motion;
+		float4 normalRoughness;
+		float4 albedo;
+		float3 specular;
+		float3 reflectance;
+		float3 masks;
+		float4 masks2;
+	};
+
+	/// Two floats as an fp16 pair, x in the low half
+	uint PackHalf2(float2 value)
+	{
+		return f32tof16(value.x) | (f32tof16(value.y) << 16);
+	}
+
+	/// Inverse of PackHalf2
+	float2 UnpackHalf2(uint packed)
+	{
+		return float2(f16tof32(packed & 0xFFFF), f16tof32(packed >> 16));
+	}
+
+	/// A value read from an R10G10B10A2_UNORM target as its bits, so writing it back restores the same texel
+	uint PackUnorm1010102(float4 value)
+	{
+		const uint3 rgb = uint3(round(saturate(value.rgb) * 1023.0));
+		const uint a = uint(round(saturate(value.a) * 3.0));
+		return rgb.r | (rgb.g << 10) | (rgb.b << 20) | (a << 30);
+	}
+
+	/// Inverse of PackUnorm1010102
+	float4 UnpackUnorm1010102(uint packed)
+	{
+		return float4(uint3(packed, packed >> 10, packed >> 20) & 1023, packed >> 30) / float4(1023.0, 1023.0, 1023.0, 3.0);
+	}
+
+	/// Packs a moved pixel's values; mirrored by UnpackMovedPixel
+	MovedPixel PackMovedPixel(MovedPixelValues values)
+	{
+		MovedPixel entry;
+		entry.a = uint4(values.target.x | (values.target.y << 16), asuint(values.depth), PackHalf2(values.main.rg), PackHalf2(values.main.ba));
+		entry.b = uint4(PackHalf2(values.motion), PackUnorm1010102(values.normalRoughness), PackUnorm1010102(values.albedo), PackHalf2(values.specular.rg));
+		entry.c = uint4(PackHalf2(float2(values.specular.b, 0.0)), PackHalf2(values.reflectance.rg), PackHalf2(float2(values.reflectance.b, 0.0)), PackHalf2(values.masks.rg));
+		entry.d = uint2(PackHalf2(float2(values.masks.b, 0.0)), PackHalf2(values.masks2.xw));
+		return entry;
+	}
+
+	/// Unpacks a moved pixel; Masks2 comes back as (x, 0, 0, w)
+	MovedPixelValues UnpackMovedPixel(MovedPixel entry)
+	{
+		MovedPixelValues values;
+		values.target = uint2(entry.a.x & 0xFFFF, entry.a.x >> 16);
+		values.depth = asfloat(entry.a.y);
+		values.main = float4(UnpackHalf2(entry.a.z), UnpackHalf2(entry.a.w));
+		values.motion = UnpackHalf2(entry.b.x);
+		values.normalRoughness = UnpackUnorm1010102(entry.b.y);
+		values.albedo = UnpackUnorm1010102(entry.b.z);
+		values.specular = float3(UnpackHalf2(entry.b.w), UnpackHalf2(entry.c.x).x);
+		values.reflectance = float3(UnpackHalf2(entry.c.y), UnpackHalf2(entry.c.z).x);
+		values.masks = float3(UnpackHalf2(entry.c.w), UnpackHalf2(entry.d.x).x);
+		const float2 masks2XW = UnpackHalf2(entry.d.y);
+		values.masks2 = float4(masks2XW.x, 0.0, 0.0, masks2XW.y);
+		return values;
 	}
 }
 

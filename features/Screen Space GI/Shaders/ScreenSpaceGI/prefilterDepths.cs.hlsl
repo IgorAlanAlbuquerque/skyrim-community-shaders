@@ -17,7 +17,17 @@
 
 Texture2D<float> srcNDCDepth : register(t0);
 // Masks2: .y = Screen Space Displacement Mapping parallax depth offset (game units); read only while SSDMDepthScale > 0
+// or SSDM's Amplified depth test runs
 Texture2D<float2> srcSSDMDepthOffset : register(t1);
+
+// SSDM's Debug-only SSGI depth test (SSDMDepthTest, active only while the menu is open). Each mode forces a change
+// in the working depth too large to miss, so the image proves whether this pass's offset reaches AO and GI.
+// Pattern (2): a checkerboard of kPatternCell-pixel cells, alternate cells pushed kPatternDepth game units back
+static const uint kPatternCell = 32;       // render pixels
+static const float kPatternDepth = 256.0;  // game units: SSGI's default radius, far past its 32-unit thickness
+// Amplified (1): the parallax offset times kAmplifyGain, clamped to kAmplifyClamp, ignoring Depth Scale and Max Depth Offset
+static const float kAmplifyGain = 64.0;
+static const float kAmplifyClamp = 4096.0;  // the stored bound, ScreenSpaceDisplacementMapping::kMaxDepthOffset (HLSL)
 
 RWTexture2D<float> outDepth0 : register(u0);
 RWTexture2D<float> outDepth1 : register(u1);
@@ -59,9 +69,30 @@ groupshared float g_scratchDepths[8][8];
 	float depth2 = ClampDepth(depths4.x);
 	float depth3 = ClampDepth(depths4.y);
 
-	// Move parallax-mapped pixels onto the relief they show, so AO and GI see it instead of the polygon
-	[branch] if (SSDMDepthScale > 0.0)
+	[branch] if (SSDMDepthTest == 2)
 	{
+		// Pattern: every non-sky pixel of alternate cells, in the gather order of depth0..3 (w, z, x, y)
+		const uint2 cell = pixCoord / kPatternCell;  // the four pixels share a cell: kPatternCell is even
+		const float push = ((cell.x + cell.y) & 1) ? kPatternDepth : 0.0;
+		depth0 += depths4.w < 1.0 ? push : 0.0;
+		depth1 += depths4.z < 1.0 ? push : 0.0;
+		depth2 += depths4.x < 1.0 ? push : 0.0;
+		depth3 += depths4.y < 1.0 ? push : 0.0;
+	}
+	else if (SSDMDepthTest == 1)
+	{
+		// Amplified: the parallax offset as stored, scaled far past any setting
+		float4 offsets4 = srcSSDMDepthOffset.GatherGreen(samplerPointClamp, uv * frameScale);
+		offsets4 = clamp(offsets4 * kAmplifyGain, -kAmplifyClamp, kAmplifyClamp);
+		depth0 = max(depth0 + offsets4.w, 0.0);
+		depth1 = max(depth1 + offsets4.z, 0.0);
+		depth2 = max(depth2 + offsets4.x, 0.0);
+		depth3 = max(depth3 + offsets4.y, 0.0);
+	}
+	else if (SSDMDepthScale > 0.0)
+	{
+		// Move parallax-mapped pixels onto the relief they show, so AO and GI see it instead of the polygon.
+		// Mirrored by SSDM debugView mode 5 (SSGI Relief), together with DepthMIPFilter's LINEAR_FILTER average
 		float4 offsets4 = srcSSDMDepthOffset.GatherGreen(samplerPointClamp, uv * frameScale);
 		offsets4 = clamp(offsets4 * SSDMDepthScale, -SSDMMaxDepthOffset, SSDMMaxDepthOffset);
 		depth0 = max(depth0 + offsets4.w, 0.0);

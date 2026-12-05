@@ -1,4 +1,6 @@
-// Screen Space Displacement Mapping silhouettes, pass 1 of 3.
+// Screen Space Displacement Mapping silhouettes, pass 1 of 3: claim the pixels to move. Runs on the published
+// opaque depth and Masks2, before Screen Space GI and the deferred composite; silhouetteGather.cs.hlsl and
+// silhouetteWrite.hlsl then move the G-buffer pixels it claims.
 //
 // Only pixels that form an outline act. Each moves the outline by its signed relief contour height C
 // (Masks2.z), averaged with its neighbours ±1 and ±2 pixels along the outline on the same surface and side

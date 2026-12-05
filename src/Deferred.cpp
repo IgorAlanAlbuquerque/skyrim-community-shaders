@@ -350,6 +350,12 @@ void Deferred::DeferredPasses()
 	auto finalDepthCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 	context->CopyResource(finalDepthCopy.texture, depth.texture);
 	sceneDepthFinal = true;
+
+	// Relief silhouettes move G-buffer pixels and their depth past outlines before SSGI, subsurface scattering
+	// and the composite read them, so those light the extensions at their own position. They refresh the depth
+	// copy above. The SSDM debug view (a no-op unless enabled in its Debug section) runs inside, on unmoved data.
+	auto& ssdm = globals::features::screenSpaceDisplacementMapping;
+	ssdm.DrawSilhouettes();
 	auto reflectance = renderer->GetRuntimeData().renderTargets[REFLECTANCE];
 
 	auto motionVectors = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
@@ -456,14 +462,6 @@ void Deferred::DeferredPasses()
 
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
-
-	// Relief silhouettes read the lit opaque frame and must run before transparents and TAA reproject it.
-	// The debug view (a no-op unless enabled in its Debug section) follows, once the claims are complete.
-	auto& ssdm = globals::features::screenSpaceDisplacementMapping;
-	ssdm.DrawSilhouettes();
-	ssdm.DrawDebugView();
-	// The silhouettes' depth goes in after the debug view, which reads the depth the scatter saw
-	ssdm.WriteSilhouetteDepth();
 
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();

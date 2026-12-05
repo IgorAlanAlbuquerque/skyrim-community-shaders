@@ -5,9 +5,9 @@
 //   and a stone's lower edge, C < 0), brightness = |C| / VisualRange.
 // Mode 2, silhouette coverage: pixels claimed by the scatter pass, cyan where an extension shows the
 //   mirrored surface texture, and where it falls back to the edge pixel (the same SSDMSilhouette::ColourSource
-//   rule the resolve applies) magenta when the mirrored pixel is off the surface's plane or the Edge texture
+//   rule the gather applies) magenta when the mirrored pixel is off the surface's plane or the Edge texture
 //   source is selected, violet when it lies outside the render area; orange where a joint cuts in (dimmed when its
-//   background pixel is covered by an extension, so the resolve leaves it as is), brighter the farther the
+//   background pixel is covered by an extension, so the gather leaves it as is), brighter the farther the
 //   relief reached; contour height shown dimly underneath for context. Red marks holes: unclaimed pixels
 //   between two extension claims on opposite sides (left-right, up-down or diagonal) that are in front of
 //   what the pixel shows, so the background shows through the extended area there. Yellow marks pixels
@@ -28,6 +28,9 @@
 //   brightness = |relief| / VisualRange, in game units: yellow for raised regions and blue for sunken ones
 //   below ReliefThreshold; green for raised regions (stones) and red for sunken ones (joints) that pass it,
 //   so the pack-independent decision can be read.
+// Mode 5, SSGI relief: the depth offset as Screen Space GI applies it at its working resolution, coloured as mode 0:
+//   clamp(Masks2.y * Depth Scale, +-Max Depth Offset), averaged over the 2^m x 2^m render-pixel block SSGI's mip m
+//   reads (m = 0 full, 1 half, 2 quarter resolution); black while "Apply to Screen Space GI" is inactive.
 
 #include "ScreenSpaceDisplacementMapping/silhouetteCommon.hlsli"
 
@@ -44,6 +47,10 @@ cbuffer DebugViewCB : register(b1)
 	uint Mode;
 	float ReliefThreshold;     // mode 4: game units above which a region is marked green
 	uint PreviousClaimsValid;  // mode 2: PreviousClaims holds last frame's claims (MaxSilhouettePixels comes from SilhouetteCB)
+	uint SSGIBlockShift;       // mode 5: Screen Space GI's resolution mip (0 full, 1 half, 2 quarter)
+	float SSGIDepthScale;      // mode 5: the Depth Scale SSGI applies, 0 while the option is inactive
+	float SSGIMaxDepthOffset;  // mode 5: the clamp SSGI applies, in game units
+	float pad0;
 };
 
 /// Mode 3: whether a pixel lies past the outline of a surface at `outlineDepth` (silhouetteScatter.cs.hlsl's IsBackground)
@@ -197,6 +204,23 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 			color = relief > 0.0 ? float3(intensity, intensity, 0.0) : float3(0.0, 0.0, intensity);
 		else
 			color = relief > 0.0 ? float3(0.0, lerp(0.35, 1.0, intensity), 0.0) : float3(lerp(0.35, 1.0, intensity), 0.0, 0.0);
+	} else if (Mode == 5) {
+		// Mirrors ScreenSpaceGI/prefilterDepths.cs.hlsl: the offset per render pixel, then its LINEAR_FILTER mips,
+		// whose cascade of 2x2 averages is the mean over the block one texel of mip m covers
+		float offset = 0.0;
+		[branch] if (SSGIDepthScale > 0.0)
+		{
+			const uint size = 1u << SSGIBlockShift;
+			const uint2 origin = (dispatchID >> SSGIBlockShift) << SSGIBlockShift;
+			[loop] for (uint y = 0; y < size; ++y)
+			{
+				[loop] for (uint x = 0; x < size; ++x)
+					offset += clamp(Masks2Texture[origin + uint2(x, y)].y * SSGIDepthScale, -SSGIMaxDepthOffset, SSGIMaxDepthOffset);
+			}
+			offset /= float(size * size);
+		}
+		const float intensity = saturate(abs(offset) / range);
+		color = offset < 0.0 ? float3(intensity, 0.0, 0.0) : float3(0.0, 0.0, intensity);
 	} else {
 		const float context = 0.25 * saturate(abs(masks2.z) / range);
 		color = masks2.z < 0.0 ? float3(context, 0.0, 0.0) : float3(0.0, context, 0.0);

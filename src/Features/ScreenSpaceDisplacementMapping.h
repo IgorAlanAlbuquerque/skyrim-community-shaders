@@ -22,14 +22,15 @@
  * of its own, and it is as stable as POM itself.
  *
  * Silhouettes: when enabled at startup, Masks2 widens to R16G16B16A16_FLOAT and Lighting.hlsl also
- * writes the relief protrusion above each polygon point (.z). After the deferred composite, a scatter
- * pass walks each relief column (polygon point to heightfield top, along the depth-reconstructed
- * geometric normal) in screen space and claims background pixels behind a depth discontinuity; a
- * resolve pass copies colour, motion vectors and the normal texel from the claiming pixel. Only relief
- * above the mesh plane protrudes, so bricks stand out past an edge while mortar stays at it. A depth
- * pass (WriteSilhouetteDepth) then writes the extensions' depth into the main depth-stencil and
- * refreshes the depth copy from it, so temporal AA, volumetric lighting, water and transparents treat
- * the extended pixels as the object; the depth buffer changes only there.
+ * writes the relief protrusion above each polygon point (.z). Right after the opaque depth is published,
+ * before Screen Space GI, subsurface scattering and the deferred composite, a scatter pass walks each
+ * relief column (polygon point to heightfield top, along the depth-reconstructed geometric normal) in
+ * screen space and claims background pixels behind a depth discontinuity. A gather pass lists every
+ * claimed pixel with the values it takes from the unmoved G-buffer, and a write pass draws that list into
+ * the eight G-buffer targets and the main depth, then refreshes the depth copy. Only relief above the mesh
+ * plane protrudes, so bricks stand out past an edge while mortar stays at it. Every later pass (SSGI, the
+ * composite's lighting, temporal AA, volumetric lighting, water, transparents) sees the extended pixels as
+ * the object; the G-buffer and depth change only there.
  * Design: docs/development/ssdm-silhouette-spec.md.
  */
 struct ScreenSpaceDisplacementMapping : Feature
@@ -56,19 +57,24 @@ struct ScreenSpaceDisplacementMapping : Feature
 	virtual void DrawSettings() override;
 
 	virtual bool HasDebugSection() const override { return true; }
-	/** @brief Draws the depth offset visualisation (red = raised, blue = recessed, black = none). */
+	/**
+	 * @brief Draws the Debug section: the debug view and its channels (Depth Offset, Protrusion, Contour, Relief,
+	 * SSGI Relief) with the silhouette coverage override, the SSGI depth test (active only while the menu is open),
+	 * the line reporting whether "Apply to Screen Space GI" is active or why not, and the moved-pixel count while
+	 * the silhouettes run.
+	 */
 	virtual void DrawDebugSection() override;
 
 	/** @brief Drops the debug view and silhouette shaders so they recompile on next use. */
 	virtual void ClearShaderCache() override;
 
 	/**
-	 * @brief Renders the Debug section visualisation (depth offset, protrusion or silhouette coverage)
-	 * while it is enabled.
+	 * @brief Renders the Debug section visualisation (depth offset, protrusion, contour, relief, SSGI relief or
+	 * silhouette coverage) while it is enabled.
 	 *
-	 * Called from Deferred::DeferredPasses right after DrawSilhouettes(), where Masks2 and the
-	 * silhouette claims hold this frame's data, and before WriteSilhouetteDepth(), so it reads the depth
-	 * the scatter saw. Allocates its textures on first use, so it costs nothing while the view is off.
+	 * Called by DrawSilhouettes() between the scatter and the gather, where the claims hold this frame's data
+	 * and Masks2 and the depth are still unmoved, or on its own when the silhouette passes do not run.
+	 * Allocates its textures on first use, so it costs nothing while the view is off.
 	 */
 	void DrawDebugView();
 
@@ -83,6 +89,17 @@ struct ScreenSpaceDisplacementMapping : Feature
 	 * loaded, and the SSGI option to be on with a non-zero depth scale.
 	 */
 	bool IsSSGIDepthActive() const;
+
+	/**
+	 * @brief True while the menu is open and the Debug section's SSGI depth test is not Off.
+	 *
+	 * The test replaces Screen Space GI's working-depth offset with an amplified or a fixed pattern, so it
+	 * must never run during gameplay; closing the menu turns it off.
+	 */
+	bool IsSSGIDepthTestActive() const;
+
+	/** @brief The SSGI depth test mode while it is active (1 amplified, 2 pattern), otherwise 0; read by ScreenSpaceGI::UpdateSB. */
+	uint GetSSGIDepthTest() const;
 
 	/**
 	 * @brief True when the silhouette passes run this frame.
@@ -101,24 +118,16 @@ struct ScreenSpaceDisplacementMapping : Feature
 	bool IsReliefDebugActive() const;
 
 	/**
-	 * @brief Extends relief outlines: copies the main target, scatters relief columns into the claim
-	 * texture, then resolves claimed pixels from their source pixel.
+	 * @brief Extends relief outlines by moving G-buffer pixels: scatters relief columns into the claim texture,
+	 * runs DrawDebugView(), gathers every claimed pixel's values from the unmoved G-buffer into a list, then
+	 * draws the list into the eight G-buffer targets and the main depth and refreshes the depth copy.
 	 *
-	 * Called from Deferred::DeferredPasses after the deferred composite. No-op when
-	 * IsSilhouetteActive() is false or IsReliefDebugActive() is true; creates its shaders and textures on
-	 * first use.
+	 * Called from Deferred::DeferredPasses right after the opaque depth is published, before Screen Space GI,
+	 * subsurface scattering and the composite, so they light the extensions at their own position. When
+	 * IsSilhouetteActive() is false or IsReliefDebugActive() is true it only runs DrawDebugView(). Creates its
+	 * shaders and buffers on first use and restores the pipeline state it changes.
 	 */
 	void DrawSilhouettes();
-
-	/**
-	 * @brief Writes the depth of the extended area into the main depth-stencil and refreshes the depth copy
-	 * from it, so later passes (temporal AA, volumetric lighting, water, transparents) see the extensions as
-	 * the object rather than the background behind them.
-	 *
-	 * Called from Deferred::DeferredPasses after DrawDebugView(), which reads the depth the scatter saw.
-	 * No-op unless DrawSilhouettes() drew this frame. Restores the pipeline state it changes.
-	 */
-	void WriteSilhouetteDepth();
 
 	/**
 	 * @brief Whether Masks2 was created with the protrusion channel (.z).
@@ -200,54 +209,70 @@ private:
 		float DepthBias;
 		float MaxDistance;
 		float FadeRange;
-		uint TextureSource;  // Settings::SilhouetteTextureSource
-		float StackGap;      // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
-		float pad1[3];
+		uint TextureSource;       // Settings::SilhouetteTextureSource
+		float StackGap;           // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
+		uint MovedPixelCapacity;  // entries movedPixels holds; the write culls entries at or past it
+		float2 WriteTargetSize;   // main depth texture's size in pixels, the write pass's viewport
 	};
 	STATIC_ASSERT_ALIGNAS_16(SilhouetteCB);
 
-	/** @brief Compiles the silhouette compute shaders and the depth pass's shaders; sets silhouetteShaderFailed on failure. */
+	/** @brief Compiles the scatter and gather compute shaders and the write pass's shaders; sets silhouetteShaderFailed on failure. */
 	void CompileSilhouetteShaders();
 
 	/**
-	 * @brief Creates or resizes the claim texture and the source copies to the main target, and creates the
-	 * depth pass's states once; false if unavailable.
+	 * @brief Creates or resizes the claim texture and the moved-pixel list to the main target, and creates the
+	 * write pass's states once; false if unavailable.
 	 */
 	bool EnsureSilhouetteResources();
 
-	/** @brief Creates the depth pass's depth-stencil, blend and rasterizer states once. */
-	void EnsureSilhouetteDepthStates();
+	/** @brief Creates the write pass's depth-stencil, blend and rasterizer states once. */
+	void EnsureSilhouetteWriteStates();
+
+	/** @brief Entries in the moved-pixel list per this many render pixels: up to one pixel in 16 may move. */
+	static constexpr uint kMovedPixelsPerEntryDivisor = 16;
+	/** @brief Bytes per moved-pixel entry; mirrors SSDMSilhouette::MovedPixel in silhouetteCommon.hlsli. */
+	static constexpr uint kMovedPixelStride = 56;
+	/** @brief Staging buffers the list's count rotates through, so reading one never waits on the GPU. */
+	static constexpr uint kMovedPixelCountBuffers = 3;
 
 	eastl::unique_ptr<Texture2D> texSilhouette = nullptr;
-	// Copies of the resolve's sources: UAVs of these formats cannot be read in D3D11, and reading the
-	// targets being written would race with pixels the resolve is updating
-	eastl::unique_ptr<Texture2D> texMainCopy = nullptr;
-	eastl::unique_ptr<Texture2D> texMotionVectorsCopy = nullptr;
-	eastl::unique_ptr<Texture2D> texNormalsCopy = nullptr;
 	eastl::unique_ptr<ConstantBuffer> silhouetteCB = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> silhouetteScatterCS = nullptr;
-	winrt::com_ptr<ID3D11ComputeShader> silhouetteResolveCS = nullptr;
-	// Depth pass (WriteSilhouetteDepth): full-screen triangle writing SV_Depth, no colour
-	winrt::com_ptr<ID3D11VertexShader> silhouetteDepthVS = nullptr;
-	winrt::com_ptr<ID3D11PixelShader> silhouetteDepthPS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> silhouetteGatherCS = nullptr;
+	// Write pass: one point per listed pixel, writing the eight G-buffer targets and SV_Depth
+	winrt::com_ptr<ID3D11VertexShader> silhouetteWriteVS = nullptr;
+	winrt::com_ptr<ID3D11PixelShader> silhouetteWritePS = nullptr;
 	winrt::com_ptr<ID3D11DepthStencilState> silhouetteDepthState = nullptr;
-	winrt::com_ptr<ID3D11BlendState> silhouetteDepthBlendState = nullptr;
+	winrt::com_ptr<ID3D11BlendState> silhouetteWriteBlendState = nullptr;
 	winrt::com_ptr<ID3D11RasterizerState> silhouetteDepthRasterizerState = nullptr;
+	// The gather's list (append UAV, read by the write's vertex shader), the write's indirect arguments
+	// (vertex count copied from the list's counter) and the count's staging copies for the Debug section
+	eastl::unique_ptr<Buffer> movedPixels = nullptr;
+	eastl::unique_ptr<Buffer> movedPixelsDrawArgs = nullptr;
+	eastl::unique_ptr<Buffer> movedPixelsCount[kMovedPixelCountBuffers] = {};
+	uint movedPixelCapacity = 0;
+	uint movedPixelCountFrame = 0;       // which staging buffer receives the next count
+	uint lastMovedPixelCount = 0;        // last count read back, shown by the Debug section
+	bool movedPixelCountWanted = false;  // set while the Debug section shows the count; the readback runs only then
 	bool silhouetteShaderFailed = false;
-	bool silhouettesDrawnThisFrame = false;  // set by DrawSilhouettes, consumed by WriteSilhouetteDepth
 
 	/** @brief Mirrors DebugViewCB in debugView.cs.hlsl. */
 	struct alignas(16) DebugViewCB
 	{
 		float VisualRange;
-		uint Mode;                 // 0 depth offset, 1 contour height, 2 silhouette coverage, 3 contour decision, 4 relief
+		uint Mode;                 // 0 depth offset, 1 contour height, 2 silhouette coverage, 3 contour decision, 4 relief, 5 SSGI relief
 		float ReliefThreshold;     // mode 4: game units above which a region is marked green
 		uint PreviousClaimsValid;  // mode 2: texPreviousClaims holds last frame's claims
+		uint SSGIBlockShift;       // mode 5: Screen Space GI's resolution mip (0 full, 1 half, 2 quarter)
+		float SSGIDepthScale;      // mode 5: the Depth Scale SSGI applies, 0 while IsSSGIDepthActive() is false
+		float SSGIMaxDepthOffset;  // mode 5: the clamp SSGI applies, in game units
+		float pad0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(DebugViewCB);
 
 	bool showDebugView = false;
-	int debugChannel = 0;  // 0 depth offset (Masks2.y), 1 protrusion (signed Masks2.z), 2 contour, 3 relief
+	int debugChannel = 0;   // 0 depth offset (Masks2.y), 1 protrusion (signed Masks2.z), 2 contour, 3 relief, 4 SSGI relief
+	int ssgiDepthTest = 0;  // Debug-only SSGI depth test, never saved: 0 off, 1 amplified, 2 pattern
 	bool showSilhouetteCoverage = false;
 	float debugVisualRange = 8.0f;  // Game units shown at full brightness
 	float debugViewScale = 0.3f;

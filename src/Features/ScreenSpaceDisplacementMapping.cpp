@@ -85,6 +85,16 @@ bool ScreenSpaceDisplacementMapping::IsSSGIDepthActive() const
 	       globals::features::screenSpaceGI.loaded;
 }
 
+bool ScreenSpaceDisplacementMapping::IsSSGIDepthTestActive() const
+{
+	return loaded && globals::menu->IsOpen() && ssgiDepthTest != 0;
+}
+
+uint ScreenSpaceDisplacementMapping::GetSSGIDepthTest() const
+{
+	return IsSSGIDepthTestActive() ? static_cast<uint>(std::clamp(ssgiDepthTest, 0, 2)) : 0u;
+}
+
 void ScreenSpaceDisplacementMapping::DrawSettings()
 {
 	if (!globals::features::extendedMaterials.loaded)
@@ -123,8 +133,9 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_silhouettes_tooltip"),
 							  "Extends the outlines of parallax-mapped surfaces with their relief: bricks and stones stand out past "
-							  "an edge while the joints between them stay recessed. Enabling it needs a restart if the game was "
-							  "started with it off."));
+							  "an edge while the joints between them stay recessed. The extensions continue the surface's texture and are "
+							  "lit, shaded and occluded at their own position like the rest of the scene. Enabling it needs a restart if "
+							  "the game was started with it off."));
 	}
 
 	{
@@ -205,13 +216,14 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 		"Depth offset: red is closer than the polygon (raised relief), blue farther (recessed), black no parallax. "
 		"Protrusion: green, only relief that stands out enough from its surroundings to extend outlines (Relief Threshold); red marks what lies below the local relief level and cuts in (joints, a stone's lower edge). "
 		"On an outline, a stone's bump spans its green plus the red of the joint beside it: its height above that joint. "
-		"Coverage: pixels silhouettes added to outlines, cyan where they continue the surface's texture, magenta where they repeat the edge pixel because the surface to mirror turns away (or Edge is selected), violet where it lies outside the view, orange where a joint cuts in; red marks holes where the background shows between extensions, yellow pixels whose coverage changed since the last frame (with temporal AA, expected only along an extension's outer edge). "
+		"Coverage: pixels silhouettes added to outlines (lit at their own position like the rest of the scene), cyan where they continue the surface's texture, magenta where they repeat the edge pixel because the surface to mirror turns away (or Edge is selected), violet where it lies outside the view, orange where a joint cuts in; red marks holes where the background shows between extensions, yellow pixels whose coverage changed since the last frame (with temporal AA, expected only along an extension's outer edge). "
 		"Contour: on outlines, green where a stone extends, red where a joint cuts in, grey where either was skipped (a sheet just behind, a stone under half a pixel near the camera, a thin structure, no background to show, or a joint on a wall seen along its length), blue where the surface's orientation cannot be trusted (thin, curved or cut off on both sides). "
-		"Relief: how far each region stands out (yellow) or sinks (blue), in game units (Visual Range = full brightness), counting its neighbours a few texels away so a stone's edge shows its centre's colour; green for stones and red for joints that pass Relief Threshold. While shown, silhouettes are paused: the relief takes the place of their contour height."));
+		"Relief: how far each region stands out (yellow) or sinks (blue), in game units (Visual Range = full brightness), counting its neighbours a few texels away so a stone's edge shows its centre's colour; green for stones and red for joints that pass Relief Threshold. While shown, silhouettes are paused: the relief takes the place of their contour height. "
+		"SSGI Relief: the depth offset as Screen Space GI applies it at its own resolution (Depth Scale, Max Depth Offset, averaged over the pixels one SSGI pixel covers), coloured like Depth Offset; black while Apply to Screen Space GI is inactive."));
 
 	ImGui::Checkbox(T(TKEY("show_depth_offset"), "Show Depth Offset"), &showDebugView);
 	const char* channels[] = { T(TKEY("debug_channel_depth_offset"), "Depth Offset"), T(TKEY("debug_channel_protrusion"), "Protrusion"),
-		T(TKEY("debug_channel_contour"), "Contour"), T(TKEY("debug_channel_relief"), "Relief") };
+		T(TKEY("debug_channel_contour"), "Contour"), T(TKEY("debug_channel_relief"), "Relief"), T(TKEY("debug_channel_ssgi_relief"), "SSGI Relief") };
 	ImGui::Combo(T(TKEY("debug_channel"), "Channel"), &debugChannel, channels, IM_ARRAYSIZE(channels));
 	ImGui::Checkbox(T(TKEY("show_silhouette_coverage"), "Show Silhouette Coverage"), &showSilhouetteCoverage);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -222,6 +234,42 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 		ImGui::Text("%s", T(TKEY("visual_range_tooltip"), "Offset, in game units, shown at full brightness."));
 	}
 	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugViewScale, 0.1f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+	ImGui::Spacing();
+	const char* depthTests[] = { T(TKEY("ssgi_depth_test_off"), "Off"), T(TKEY("ssgi_depth_test_amplified"), "Amplified"),
+		T(TKEY("ssgi_depth_test_pattern"), "Pattern") };
+	ImGui::Combo(T(TKEY("ssgi_depth_test"), "SSGI Depth Test"), &ssgiDepthTest, depthTests, IM_ARRAYSIZE(depthTests));
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("ssgi_depth_test_tooltip"),
+							  "Forces a change in Screen Space GI's working depth too large to miss, only while this menu is open; watch SSGI's texAoOutput or the image. "
+							  "Pattern: a 32-pixel checkerboard of 256-unit steps on every surface. If it does not show, Screen Space GI is not running. "
+							  "Amplified: the parallax offset times 64, even with Apply to Screen Space GI off. Deep dark joints mean the offset reaches Screen Space GI "
+							  "and the problem is its size; no change on parallax walls while Pattern shows means the offset is missing."));
+	}
+
+	// The first reason "Apply to Screen Space GI" has no effect, in the order a user would check them
+	const auto& ssgi = globals::features::screenSpaceGI;
+	if (!ssgi.loaded)
+		Util::Text::WrappedWarning("%s", T(TKEY("ssgi_depth_inactive_ssgi"), "Apply to Screen Space GI: inactive, Screen Space GI is not loaded."));
+	else if (!globals::features::extendedMaterials.loaded)
+		Util::Text::WrappedWarning("%s", T(TKEY("ssgi_depth_inactive_emat"), "Apply to Screen Space GI: inactive, Extended Materials is not loaded."));
+	else if (!settings.EnableSSGIDepth)
+		Util::Text::WrappedWarning("%s", T(TKEY("ssgi_depth_inactive_option"), "Apply to Screen Space GI: inactive, the option is off."));
+	else if (settings.DepthScale <= 0.0f)
+		Util::Text::WrappedWarning("%s", T(TKEY("ssgi_depth_inactive_scale"), "Apply to Screen Space GI: inactive, Depth Scale is 0."));
+	else if (!ssgi.settings.Enabled)
+		Util::Text::WrappedWarning("%s", T(TKEY("ssgi_depth_inactive_disabled"), "Apply to Screen Space GI: inactive, Screen Space GI is disabled in its settings."));
+	else
+		Util::Text::WrappedInfo("%s", T(TKEY("ssgi_depth_active"), "Apply to Screen Space GI: active."));
+
+	// The count is read back a few frames late from a staging copy that DrawSilhouettes makes only while this shows
+	if (IsSilhouetteActive() && !IsReliefDebugActive() && movedPixelCapacity > 0) {
+		movedPixelCountWanted = true;
+		ImGui::TextUnformatted(I18n::GetSingleton()->Format(TKEY("moved_pixels"),
+													   { { "count", std::to_string(lastMovedPixelCount) }, { "capacity", std::to_string(movedPixelCapacity) } },
+													   "Moved pixels this frame: {count} of {capacity}")
+				.c_str());
+	}
 
 	if (debugViewShaderFailed)
 		Util::Text::WrappedError("%s", T(TKEY("debug_shader_failed"), "The debug view shader failed to compile; see the log."));
@@ -237,9 +285,9 @@ void ScreenSpaceDisplacementMapping::ClearShaderCache()
 	debugViewCS = nullptr;
 	debugViewShaderFailed = false;
 	silhouetteScatterCS = nullptr;
-	silhouetteResolveCS = nullptr;
-	silhouetteDepthVS = nullptr;
-	silhouetteDepthPS = nullptr;
+	silhouetteGatherCS = nullptr;
+	silhouetteWriteVS = nullptr;
+	silhouetteWritePS = nullptr;
 	silhouetteShaderFailed = false;
 }
 
@@ -252,12 +300,19 @@ void ScreenSpaceDisplacementMapping::DrawDebugView()
 	// only while the silhouette passes run; without them the contour channel falls back to protrusion
 	const bool silhouetteData = IsSilhouetteActive() && !IsReliefDebugActive() && texSilhouette && silhouetteCB;
 	const bool coverage = showSilhouetteCoverage && silhouetteData;
-	// Channel 3 (relief) reads Masks2.z, written by the material pass while ReliefDebug is set, so it needs
-	// no silhouette bindings; coverage (2) and contour (3) do. Channel 2 (contour) falls back to protrusion
-	// without this frame's silhouette data.
-	const uint mode = coverage ? 2u :
-	                             (debugChannel == 3 ? 4u :
-													  (debugChannel == 2 ? (silhouetteData ? 3u : 1u) : static_cast<uint>(std::clamp(debugChannel, 0, 1))));
+	// UI channel to shader mode. Channel 3 (relief, mode 4) reads Masks2.z, written by the material pass while
+	// ReliefDebug is set, and channel 4 (SSGI relief, mode 5) Masks2.y, so neither needs silhouette bindings;
+	// coverage (2) and contour (3) do. Channel 2 (contour) falls back to protrusion without this frame's
+	// silhouette data.
+	uint mode = static_cast<uint>(std::clamp(debugChannel, 0, 1));
+	if (coverage)
+		mode = 2u;
+	else if (debugChannel == 2)
+		mode = silhouetteData ? 3u : 1u;
+	else if (debugChannel == 3)
+		mode = 4u;
+	else if (debugChannel == 4)
+		mode = 5u;
 	const bool silhouetteBindings = mode == 2 || mode == 3;
 
 	auto renderer = globals::game::renderer;
@@ -315,12 +370,20 @@ void ScreenSpaceDisplacementMapping::DrawDebugView()
 		previousClaimsValid = false;
 	}
 
-	debugViewCB->Update(DebugViewCB{ .VisualRange = debugVisualRange, .Mode = mode, .ReliefThreshold = settings.ReliefThreshold, .PreviousClaimsValid = previousClaimsValid ? 1u : 0u });
+	// SSGI relief mirrors what Screen Space GI's depth prefilter applies at its working resolution
+	const auto& ssgi = globals::features::screenSpaceGI;
+	debugViewCB->Update(DebugViewCB{ .VisualRange = debugVisualRange,
+		.Mode = mode,
+		.ReliefThreshold = settings.ReliefThreshold,
+		.PreviousClaimsValid = previousClaimsValid ? 1u : 0u,
+		.SSGIBlockShift = ssgi.loaded ? static_cast<uint>(std::clamp(ssgi.settings.ResolutionMode, 0, 2)) : 0u,
+		.SSGIDepthScale = IsSSGIDepthActive() ? settings.DepthScale : 0.0f,
+		.SSGIMaxDepthOffset = settings.MaxDepthOffset,
+		.pad0 = 0.0f });
 
-	// Coverage applies the resolve's colour-source rule and contour the scatter's decision, so both need the
-	// depth and the silhouette constants; silhouetteCB still holds this frame's values because
-	// DrawSilhouettes runs first, and the depth copy still holds the depth the scatter saw because
-	// WriteSilhouetteDepth runs after this
+	// Coverage applies the gather's colour-source rule and contour the scatter's decision, so both need the
+	// depth and the silhouette constants; DrawSilhouettes calls this between its scatter and its gather, so
+	// silhouetteCB holds this frame's values and the depth copy and Masks2 are still the ones the scatter saw
 	ID3D11ShaderResourceView* srvs[4] = { masks2.SRV, coverage ? texSilhouette->srv.get() : nullptr, silhouetteBindings ? Util::GetCurrentSceneDepthSRV() : nullptr,
 		coverage ? texPreviousClaims->srv.get() : nullptr };
 	ID3D11UnorderedAccessView* uav = texDebugView->uav.get();
@@ -392,45 +455,44 @@ void ScreenSpaceDisplacementMapping::LoadSettings(json& o_json)
 	settings.ReliefRuleVersion = kReliefRuleVersion;
 }
 
-namespace
-{
-	/** @brief Recreates an SRV-only copy of a render target when its size or format no longer matches. */
-	bool EnsureCopyOf(const RE::BSGraphics::RenderTargetData& source, eastl::unique_ptr<Texture2D>& copy, const char* name)
-	{
-		if (!source.texture || !source.SRV)
-			return false;
-
-		D3D11_TEXTURE2D_DESC sourceDesc;
-		source.texture->GetDesc(&sourceDesc);
-		if (copy && copy->desc.Width == sourceDesc.Width && copy->desc.Height == sourceDesc.Height && copy->desc.Format == sourceDesc.Format)
-			return true;
-
-		D3D11_TEXTURE2D_DESC copyDesc = sourceDesc;
-		copyDesc.Usage = D3D11_USAGE_DEFAULT;
-		copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		copyDesc.CPUAccessFlags = 0;
-		copyDesc.MiscFlags = 0;
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
-		source.SRV->GetDesc(&srvDesc);
-		copy = eastl::make_unique<Texture2D>(copyDesc, name);
-		copy->CreateSRV(srvDesc);
-		return true;
-	}
-}
-
 bool ScreenSpaceDisplacementMapping::EnsureSilhouetteResources()
 {
-	EnsureSilhouetteDepthStates();
+	EnsureSilhouetteWriteStates();
 
 	auto& rts = globals::game::renderer->GetRuntimeData().renderTargets;
 	const auto& main = rts[globals::deferred->forwardRenderTargets[0]];
-	if (!EnsureCopyOf(main, texMainCopy, "SSDM::MainCopy") ||
-		!EnsureCopyOf(rts[RE::RENDER_TARGET::kMOTION_VECTOR], texMotionVectorsCopy, "SSDM::MotionVectorsCopy") ||
-		!EnsureCopyOf(rts[globals::deferred->forwardRenderTargets[2]], texNormalsCopy, "SSDM::NormalsCopy"))
+	if (!main.texture)
 		return false;
 
 	D3D11_TEXTURE2D_DESC mainDesc;
 	main.texture->GetDesc(&mainDesc);
+
+	if (!silhouetteCB)
+		silhouetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SilhouetteCB>(), "SSDM::SilhouetteCB");
+
+	if (!movedPixelsDrawArgs) {
+		// VertexCountPerInstance is overwritten each frame from the list's counter; one instance, no offsets
+		const UINT initialArgs[4] = { 0, 1, 0, 0 };
+		D3D11_SUBRESOURCE_DATA init = { .pSysMem = initialArgs };
+		movedPixelsDrawArgs = eastl::make_unique<Buffer>(
+			D3D11_BUFFER_DESC{ .ByteWidth = sizeof(initialArgs), .Usage = D3D11_USAGE_DEFAULT, .BindFlags = 0, .CPUAccessFlags = 0, .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, .StructureByteStride = 0 },
+			&init, "SSDM::MovedPixelsDrawArgs");
+		for (auto& count : movedPixelsCount)
+			count = eastl::make_unique<Buffer>(
+				D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = D3D11_USAGE_STAGING, .BindFlags = 0, .CPUAccessFlags = D3D11_CPU_ACCESS_READ, .MiscFlags = 0, .StructureByteStride = 0 },
+				nullptr, "SSDM::MovedPixelsCount");
+	}
+
+	const uint capacity = static_cast<uint>((static_cast<uint64_t>(mainDesc.Width) * mainDesc.Height + kMovedPixelsPerEntryDivisor - 1) / kMovedPixelsPerEntryDivisor);
+	if (!movedPixels || movedPixelCapacity != capacity) {
+		movedPixels = eastl::make_unique<Buffer>(
+			D3D11_BUFFER_DESC{ .ByteWidth = capacity * kMovedPixelStride, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, .CPUAccessFlags = 0, .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, .StructureByteStride = kMovedPixelStride },
+			nullptr, "SSDM::MovedPixels");
+		movedPixels->CreateSRV({ .Format = DXGI_FORMAT_UNKNOWN, .ViewDimension = D3D11_SRV_DIMENSION_BUFFER, .Buffer = { .FirstElement = 0, .NumElements = capacity } });
+		movedPixels->CreateUAV({ .Format = DXGI_FORMAT_UNKNOWN, .ViewDimension = D3D11_UAV_DIMENSION_BUFFER, .Buffer = { .FirstElement = 0, .NumElements = capacity, .Flags = D3D11_BUFFER_UAV_FLAG_APPEND } });
+		movedPixelCapacity = capacity;
+	}
+
 	if (texSilhouette && texSilhouette->desc.Width == mainDesc.Width && texSilhouette->desc.Height == mainDesc.Height)
 		return true;
 
@@ -449,17 +511,14 @@ bool ScreenSpaceDisplacementMapping::EnsureSilhouetteResources()
 	texSilhouette = eastl::make_unique<Texture2D>(claimDesc, "SSDM::Silhouette");
 	texSilhouette->CreateSRV({ .Format = claimDesc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 } });
 	texSilhouette->CreateUAV({ .Format = claimDesc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = { .MipSlice = 0 } });
-
-	if (!silhouetteCB)
-		silhouetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SilhouetteCB>(), "SSDM::SilhouetteCB");
 	return true;
 }
 
-void ScreenSpaceDisplacementMapping::EnsureSilhouetteDepthStates()
+void ScreenSpaceDisplacementMapping::EnsureSilhouetteWriteStates()
 {
 	auto device = globals::d3d::device;
 	if (!silhouetteDepthState) {
-		// Every claimed pixel takes the claim's depth whatever was there; stencil is left untouched
+		// Every moved pixel takes its listed depth whatever was there; stencil is left untouched
 		D3D11_DEPTH_STENCIL_DESC desc = {};
 		desc.DepthEnable = true;
 		desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -468,12 +527,14 @@ void ScreenSpaceDisplacementMapping::EnsureSilhouetteDepthStates()
 		DX::ThrowIfFailed(device->CreateDepthStencilState(&desc, silhouetteDepthState.put()));
 		Util::SetResourceName(silhouetteDepthState.get(), "SSDM::DepthState");
 	}
-	if (!silhouetteDepthBlendState) {
+	if (!silhouetteWriteBlendState) {
+		// Opaque writes of every channel on all eight targets: the entry replaces the texel
 		D3D11_BLEND_DESC desc = {};
+		desc.IndependentBlendEnable = false;
 		desc.RenderTarget[0].BlendEnable = false;
-		desc.RenderTarget[0].RenderTargetWriteMask = 0;
-		DX::ThrowIfFailed(device->CreateBlendState(&desc, silhouetteDepthBlendState.put()));
-		Util::SetResourceName(silhouetteDepthBlendState.get(), "SSDM::DepthBlendState");
+		desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		DX::ThrowIfFailed(device->CreateBlendState(&desc, silhouetteWriteBlendState.put()));
+		Util::SetResourceName(silhouetteWriteBlendState.get(), "SSDM::WriteBlendState");
 	}
 	if (!silhouetteDepthRasterizerState) {
 		D3D11_RASTERIZER_DESC desc = {};
@@ -487,19 +548,19 @@ void ScreenSpaceDisplacementMapping::EnsureSilhouetteDepthStates()
 
 void ScreenSpaceDisplacementMapping::CompileSilhouetteShaders()
 {
-	static constexpr const wchar_t* kDepthShader = L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteDepth.ps.hlsl";
+	static constexpr const wchar_t* kWriteShader = L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteWrite.hlsl";
 	silhouetteScatterCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
 		Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteScatter.cs.hlsl", {}, "cs_5_0")));
-	silhouetteResolveCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
-		Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteResolve.cs.hlsl", {}, "cs_5_0")));
-	silhouetteDepthVS.attach(reinterpret_cast<ID3D11VertexShader*>(Util::CompileShader(kDepthShader, { { "VSHADER", "" } }, "vs_5_0")));
-	silhouetteDepthPS.attach(reinterpret_cast<ID3D11PixelShader*>(Util::CompileShader(kDepthShader, { { "PSHADER", "" } }, "ps_5_0")));
-	if (!silhouetteScatterCS || !silhouetteResolveCS || !silhouetteDepthVS || !silhouetteDepthPS) {
+	silhouetteGatherCS.attach(reinterpret_cast<ID3D11ComputeShader*>(
+		Util::CompileShader(L"Data\\Shaders\\ScreenSpaceDisplacementMapping\\silhouetteGather.cs.hlsl", {}, "cs_5_0")));
+	silhouetteWriteVS.attach(reinterpret_cast<ID3D11VertexShader*>(Util::CompileShader(kWriteShader, {}, "vs_5_0")));
+	silhouetteWritePS.attach(reinterpret_cast<ID3D11PixelShader*>(Util::CompileShader(kWriteShader, {}, "ps_5_0")));
+	if (!silhouetteScatterCS || !silhouetteGatherCS || !silhouetteWriteVS || !silhouetteWritePS) {
 		silhouetteShaderFailed = true;
 		silhouetteScatterCS = nullptr;
-		silhouetteResolveCS = nullptr;
-		silhouetteDepthVS = nullptr;
-		silhouetteDepthPS = nullptr;
+		silhouetteGatherCS = nullptr;
+		silhouetteWriteVS = nullptr;
+		silhouetteWritePS = nullptr;
 		logger::error("[SSDM] Failed to compile the silhouette shaders; silhouettes are disabled");
 	}
 }
@@ -507,27 +568,38 @@ void ScreenSpaceDisplacementMapping::CompileSilhouetteShaders()
 void ScreenSpaceDisplacementMapping::DrawSilhouettes()
 {
 	// Masks2.z holds the region relief while the Relief channel is shown, not the contour height
-	if (!IsSilhouetteActive() || IsReliefDebugActive())
-		return;
-
-	if (!silhouetteScatterCS || !silhouetteResolveCS || !silhouetteDepthVS || !silhouetteDepthPS) {
+	bool run = IsSilhouetteActive() && !IsReliefDebugActive();
+	if (run && (!silhouetteScatterCS || !silhouetteGatherCS || !silhouetteWriteVS || !silhouetteWritePS)) {
 		CompileSilhouetteShaders();
-		if (silhouetteShaderFailed)
-			return;
+		run = !silhouetteShaderFailed;
 	}
-	if (!EnsureSilhouetteResources())
+	if (run)
+		run = EnsureSilhouetteResources();
+
+	auto renderer = globals::game::renderer;
+	auto& depthStencils = renderer->GetDepthStencilData().depthStencils;
+	const auto& depth = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+	const auto& depthCopy = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
+	ID3D11ShaderResourceView* sceneDepth = Util::GetCurrentSceneDepthSRV();
+	if (!depth.texture || !depth.views[0] || !depthCopy.texture || !sceneDepth)
+		run = false;
+
+	if (!run) {
+		DrawDebugView();
 		return;
+	}
 
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Silhouettes");
 
-	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
 	auto& rts = renderer->GetRuntimeData().renderTargets;
 	const auto& main = rts[globals::deferred->forwardRenderTargets[0]];
-	const auto& normals = rts[globals::deferred->forwardRenderTargets[2]];
 	const auto& motionVectors = rts[RE::RENDER_TARGET::kMOTION_VECTOR];
 	const auto& masks2 = rts[MASKS2];
+
+	D3D11_TEXTURE2D_DESC depthDesc;
+	depth.texture->GetDesc(&depthDesc);
 
 	silhouetteCB->Update(SilhouetteCB{
 		.SilhouetteScale = settings.SilhouetteScale,
@@ -539,183 +611,172 @@ void ScreenSpaceDisplacementMapping::DrawSilhouettes()
 		.FadeRange = settings.MaxDistance * kFadeRangeFraction,
 		.TextureSource = settings.SilhouetteTextureSource,
 		.StackGap = kStackGap,
-		.pad1 = { 0.0f, 0.0f, 0.0f } });
+		.MovedPixelCapacity = movedPixelCapacity,
+		.WriteTargetSize = { static_cast<float>(depthDesc.Width), static_cast<float>(depthDesc.Height) } });
 
 	const auto dispatchCount = Util::GetScreenDispatchCount(true);
-
-	ID3D11Buffer* cbs[1] = { silhouetteCB->CB() };
-	context->CSSetConstantBuffers(0, 1, cbs);
-	ID3D11Buffer* sharedData = globals::state->sharedDataCB->CB();
-	context->CSSetConstantBuffers(5, 1, &sharedData);
-	ID3D11Buffer* perFrame = *globals::game::perFrame;
-	context->CSSetConstantBuffers(12, 1, &perFrame);
-
-	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Copy");
-		globals::profiler->BeginPass("SSDM::Copy");
-		context->CopyResource(texMainCopy->resource.get(), main.texture);
-		context->CopyResource(texMotionVectorsCopy->resource.get(), motionVectors.texture);
-		context->CopyResource(texNormalsCopy->resource.get(), normals.texture);
-		const UINT emptyClaim[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-		context->ClearUnorderedAccessViewUint(texSilhouette->uav.get(), emptyClaim);
-		globals::profiler->EndPass();
-	}
-
-	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Scatter");
-		ID3D11ShaderResourceView* srvs[2] = { Util::GetCurrentSceneDepthSRV(), masks2.SRV };
-		ID3D11UnorderedAccessView* uavs[1] = { texSilhouette->uav.get() };
-		context->CSSetShaderResources(0, 2, srvs);
-		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-		context->CSSetShader(silhouetteScatterCS.get(), nullptr, 0);
-		globals::profiler->BeginPass("SSDM::Scatter");
-		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
-		globals::profiler->EndPass();
-
-		// The resolve reads the claims through an SRV, so release the UAV first
-		ID3D11UnorderedAccessView* nullUav[1] = { nullptr };
-		context->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
-	}
-
-	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Resolve");
-		// Scene depth and Masks2 let the resolve check that the mirrored colour source lies on the column's surface
-		ID3D11ShaderResourceView* srvs[6] = { texSilhouette->srv.get(), texMainCopy->srv.get(), texMotionVectorsCopy->srv.get(), texNormalsCopy->srv.get(),
-			Util::GetCurrentSceneDepthSRV(), masks2.SRV };
-		ID3D11UnorderedAccessView* uavs[3] = { main.UAV, motionVectors.UAV, normals.UAV };
-		context->CSSetShaderResources(0, 6, srvs);
-		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
-		context->CSSetShader(silhouetteResolveCS.get(), nullptr, 0);
-		globals::profiler->BeginPass("SSDM::Resolve");
-		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
-		globals::profiler->EndPass();
-	}
-	silhouettesDrawnThisFrame = true;
-
-	ID3D11ShaderResourceView* nullSrvs[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
-	ID3D11Buffer* nullCbs[1] = { nullptr };
-	context->CSSetShaderResources(0, 6, nullSrvs);
-	context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
-	context->CSSetConstantBuffers(0, 1, nullCbs);
-	context->CSSetConstantBuffers(5, 1, nullCbs);
-	context->CSSetConstantBuffers(12, 1, nullCbs);
-	context->CSSetShader(nullptr, nullptr, 0);
-}
-
-void ScreenSpaceDisplacementMapping::WriteSilhouetteDepth()
-{
-	if (!silhouettesDrawnThisFrame)
-		return;
-	silhouettesDrawnThisFrame = false;
-	if (!silhouetteDepthVS || !silhouetteDepthPS || !silhouetteDepthState || !silhouetteDepthBlendState || !silhouetteDepthRasterizerState ||
-		!texSilhouette || !silhouetteCB)
-		return;
-
-	auto renderer = globals::game::renderer;
-	auto context = globals::d3d::context;
-	auto& depthStencils = renderer->GetDepthStencilData().depthStencils;
-	const auto& depth = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
-	const auto& depthCopy = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
-	ID3D11ShaderResourceView* sceneDepth = Util::GetCurrentSceneDepthSRV();
-	if (!depth.texture || !depth.views[0] || !depthCopy.texture || !sceneDepth)
-		return;
-
-	ZoneScoped;
-	TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Depth");
-
-	// Save every piece of pipeline state this pass changes
-	winrt::com_ptr<ID3D11InputLayout> oldInputLayout;
-	D3D11_PRIMITIVE_TOPOLOGY oldTopology;
-	winrt::com_ptr<ID3D11VertexShader> oldVS;
-	winrt::com_ptr<ID3D11PixelShader> oldPS;
-	ID3D11ShaderResourceView* oldSrvs[2] = {};
-	ID3D11Buffer* oldCb0 = nullptr;
-	ID3D11Buffer* oldCb5 = nullptr;
-	ID3D11Buffer* oldCb12 = nullptr;
-	winrt::com_ptr<ID3D11RasterizerState> oldRasterizer;
-	UINT oldViewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-	D3D11_VIEWPORT oldViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
-	ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-	winrt::com_ptr<ID3D11DepthStencilView> oldDsv;
-	winrt::com_ptr<ID3D11DepthStencilState> oldDepthState;
-	UINT oldStencilRef = 0;
-	winrt::com_ptr<ID3D11BlendState> oldBlend;
-	FLOAT oldBlendFactor[4] = {};
-	UINT oldSampleMask = 0;
-
-	context->IAGetInputLayout(oldInputLayout.put());
-	context->IAGetPrimitiveTopology(&oldTopology);
-	context->VSGetShader(oldVS.put(), nullptr, nullptr);
-	context->PSGetShader(oldPS.put(), nullptr, nullptr);
-	context->PSGetShaderResources(0, 2, oldSrvs);
-	context->PSGetConstantBuffers(0, 1, &oldCb0);
-	context->PSGetConstantBuffers(5, 1, &oldCb5);
-	context->PSGetConstantBuffers(12, 1, &oldCb12);
-	context->RSGetState(oldRasterizer.put());
-	context->RSGetViewports(&oldViewportCount, oldViewports);
-	context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv.put());
-	context->OMGetDepthStencilState(oldDepthState.put(), &oldStencilRef);
-	context->OMGetBlendState(oldBlend.put(), oldBlendFactor, &oldSampleMask);
-
-	D3D11_TEXTURE2D_DESC depthDesc;
-	depth.texture->GetDesc(&depthDesc);
-	// The whole texture: the pixel shader discards outside the dynamic-resolution render area
-	const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(depthDesc.Width), static_cast<float>(depthDesc.Height), 0.0f, 1.0f };
-
-	context->IASetInputLayout(nullptr);
-	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	context->VSSetShader(silhouetteDepthVS.get(), nullptr, 0);
-	context->PSSetShader(silhouetteDepthPS.get(), nullptr, 0);
-	// The depth copy still holds the depth the scatter saw; it is refreshed below, after the draw
-	ID3D11ShaderResourceView* srvs[2] = { texSilhouette->srv.get(), sceneDepth };
-	context->PSSetShaderResources(0, 2, srvs);
 	ID3D11Buffer* cb0 = silhouetteCB->CB();
 	ID3D11Buffer* sharedData = globals::state->sharedDataCB->CB();
 	ID3D11Buffer* perFrame = *globals::game::perFrame;
-	context->PSSetConstantBuffers(0, 1, &cb0);
-	context->PSSetConstantBuffers(5, 1, &sharedData);
-	context->PSSetConstantBuffers(12, 1, &perFrame);
-	context->RSSetState(silhouetteDepthRasterizerState.get());
-	context->RSSetViewports(1, &viewport);
-	context->OMSetRenderTargets(0, nullptr, depth.views[0]);
-	context->OMSetDepthStencilState(silhouetteDepthState.get(), 0);
-	context->OMSetBlendState(silhouetteDepthBlendState.get(), nullptr, 0xFFFFFFFF);
+	ID3D11Buffer* nullCb = nullptr;
+	auto bindComputeConstants = [&]() {
+		context->CSSetConstantBuffers(0, 1, &cb0);
+		context->CSSetConstantBuffers(5, 1, &sharedData);
+		context->CSSetConstantBuffers(12, 1, &perFrame);
+	};
+	auto unbindComputeConstants = [&]() {
+		context->CSSetConstantBuffers(0, 1, &nullCb);
+		context->CSSetConstantBuffers(5, 1, &nullCb);
+		context->CSSetConstantBuffers(12, 1, &nullCb);
+	};
 
-	globals::profiler->BeginPass("SSDM::Depth");
-	context->Draw(3, 0);
-	globals::profiler->EndPass();
+	// Pass 1: scatter relief columns into the claims
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Scatter");
+		bindComputeConstants();
+		ID3D11ShaderResourceView* srvs[2] = { sceneDepth, masks2.SRV };
+		ID3D11UnorderedAccessView* uav = texSilhouette->uav.get();
+		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+		context->CSSetShader(silhouetteScatterCS.get(), nullptr, 0);
+		globals::profiler->BeginPass("SSDM::Scatter");
+		const UINT emptyClaim[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		context->ClearUnorderedAccessViewUint(texSilhouette->uav.get(), emptyClaim);
+		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+		globals::profiler->EndPass();
 
-	// Unbind the depth copy and the depth target before copying one into the other
-	ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-	context->PSSetShaderResources(0, 2, nullSrvs);
-	context->OMSetRenderTargets(0, nullptr, nullptr);
-	context->CopyResource(depthCopy.texture, depth.texture);
+		ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+		ID3D11UnorderedAccessView* nullUav = nullptr;
+		context->CSSetShaderResources(0, 2, nullSrvs);
+		context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+		context->CSSetShader(nullptr, nullptr, 0);
+		unbindComputeConstants();
+	}
 
-	// Restore
-	context->IASetInputLayout(oldInputLayout.get());
-	context->IASetPrimitiveTopology(oldTopology);
-	context->VSSetShader(oldVS.get(), nullptr, 0);
-	context->PSSetShader(oldPS.get(), nullptr, 0);
-	context->PSSetShaderResources(0, 2, oldSrvs);
-	context->PSSetConstantBuffers(0, 1, &oldCb0);
-	context->PSSetConstantBuffers(5, 1, &oldCb5);
-	context->PSSetConstantBuffers(12, 1, &oldCb12);
-	context->RSSetState(oldRasterizer.get());
-	context->RSSetViewports(oldViewportCount, oldViewports);
-	context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv.get());
-	context->OMSetDepthStencilState(oldDepthState.get(), oldStencilRef);
-	context->OMSetBlendState(oldBlend.get(), oldBlendFactor, oldSampleMask);
+	// The debug view reads this frame's claims with Masks2 and the depth still unmoved
+	DrawDebugView();
 
-	for (auto* srv : oldSrvs)
-		if (srv)
-			srv->Release();
-	for (auto* buffer : { oldCb0, oldCb5, oldCb12 })
-		if (buffer)
-			buffer->Release();
-	for (auto* rtv : oldRtvs)
-		if (rtv)
-			rtv->Release();
+	// Pass 2: list every claimed pixel with the values it takes; nothing is written to the G-buffer here
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Gather");
+		bindComputeConstants();
+		ID3D11ShaderResourceView* srvs[10] = { texSilhouette->srv.get(), sceneDepth, main.SRV, motionVectors.SRV,
+			rts[NORMALROUGHNESS].SRV, rts[ALBEDO].SRV, rts[SPECULAR].SRV, rts[REFLECTANCE].SRV, rts[MASKS].SRV, masks2.SRV };
+		ID3D11UnorderedAccessView* uav = movedPixels->uav.get();
+		const UINT initialCount = 0;
+		context->CSSetShaderResources(0, 10, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, &uav, &initialCount);
+		context->CSSetShader(silhouetteGatherCS.get(), nullptr, 0);
+		globals::profiler->BeginPass("SSDM::Gather");
+		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+		globals::profiler->EndPass();
+
+		ID3D11ShaderResourceView* nullSrvs[10] = {};
+		ID3D11UnorderedAccessView* nullUav = nullptr;
+		context->CSSetShaderResources(0, 10, nullSrvs);
+		context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+		context->CSSetShader(nullptr, nullptr, 0);
+		unbindComputeConstants();
+
+		context->CopyStructureCount(movedPixelsDrawArgs->resource.get(), 0, movedPixels->uav.get());
+		// While the Debug section shows the count: copy it into one staging buffer and read the one written two
+		// frames earlier without waiting; when that one is not ready yet the last value read stays
+		if (std::exchange(movedPixelCountWanted, false)) {
+			context->CopyStructureCount(movedPixelsCount[movedPixelCountFrame % kMovedPixelCountBuffers]->resource.get(), 0, movedPixels->uav.get());
+			auto* ready = movedPixelsCount[(movedPixelCountFrame + 1) % kMovedPixelCountBuffers]->resource.get();
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			if (SUCCEEDED(context->Map(ready, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
+				lastMovedPixelCount = *static_cast<const UINT*>(mapped.pData);
+				context->Unmap(ready, 0);
+			}
+			++movedPixelCountFrame;
+		}
+	}
+
+	// Pass 3: draw the list into the eight G-buffer targets and the depth
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSDM - Write");
+
+		// Save every piece of pipeline state this pass changes
+		winrt::com_ptr<ID3D11InputLayout> oldInputLayout;
+		D3D11_PRIMITIVE_TOPOLOGY oldTopology;
+		winrt::com_ptr<ID3D11VertexShader> oldVS;
+		winrt::com_ptr<ID3D11PixelShader> oldPS;
+		ID3D11ShaderResourceView* oldVsSrv = nullptr;
+		ID3D11Buffer* oldVsCb0 = nullptr;
+		winrt::com_ptr<ID3D11RasterizerState> oldRasterizer;
+		UINT oldViewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+		D3D11_VIEWPORT oldViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+		ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+		winrt::com_ptr<ID3D11DepthStencilView> oldDsv;
+		winrt::com_ptr<ID3D11DepthStencilState> oldDepthState;
+		UINT oldStencilRef = 0;
+		winrt::com_ptr<ID3D11BlendState> oldBlend;
+		FLOAT oldBlendFactor[4] = {};
+		UINT oldSampleMask = 0;
+
+		context->IAGetInputLayout(oldInputLayout.put());
+		context->IAGetPrimitiveTopology(&oldTopology);
+		context->VSGetShader(oldVS.put(), nullptr, nullptr);
+		context->PSGetShader(oldPS.put(), nullptr, nullptr);
+		context->VSGetShaderResources(0, 1, &oldVsSrv);
+		context->VSGetConstantBuffers(0, 1, &oldVsCb0);
+		context->RSGetState(oldRasterizer.put());
+		context->RSGetViewports(&oldViewportCount, oldViewports);
+		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv.put());
+		context->OMGetDepthStencilState(oldDepthState.put(), &oldStencilRef);
+		context->OMGetBlendState(oldBlend.put(), oldBlendFactor, &oldSampleMask);
+
+		// Order must match SV_Target0-7 in silhouetteWrite.hlsl
+		ID3D11RenderTargetView* rtvs[8] = { main.RTV, motionVectors.RTV, rts[NORMALROUGHNESS].RTV, rts[ALBEDO].RTV,
+			rts[SPECULAR].RTV, rts[REFLECTANCE].RTV, rts[MASKS].RTV, masks2.RTV };
+		// The whole texture: the gather lists only pixels inside the dynamic-resolution render area
+		const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(depthDesc.Width), static_cast<float>(depthDesc.Height), 0.0f, 1.0f };
+		ID3D11ShaderResourceView* entries = movedPixels->srv.get();
+
+		context->IASetInputLayout(nullptr);
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+		context->VSSetShader(silhouetteWriteVS.get(), nullptr, 0);
+		context->PSSetShader(silhouetteWritePS.get(), nullptr, 0);
+		context->VSSetShaderResources(0, 1, &entries);
+		context->VSSetConstantBuffers(0, 1, &cb0);
+		context->RSSetState(silhouetteDepthRasterizerState.get());
+		context->RSSetViewports(1, &viewport);
+		context->OMSetRenderTargets(8, rtvs, depth.views[0]);
+		context->OMSetDepthStencilState(silhouetteDepthState.get(), 0);
+		context->OMSetBlendState(silhouetteWriteBlendState.get(), nullptr, 0xFFFFFFFF);
+
+		globals::profiler->BeginPass("SSDM::Write");
+		context->DrawInstancedIndirect(movedPixelsDrawArgs->resource.get(), 0);
+		globals::profiler->EndPass();
+
+		// Unbind the list and the targets, then refresh the depth copy every later pass reads
+		ID3D11ShaderResourceView* nullSrv = nullptr;
+		context->VSSetShaderResources(0, 1, &nullSrv);
+		context->OMSetRenderTargets(0, nullptr, nullptr);
+		context->CopyResource(depthCopy.texture, depth.texture);
+
+		// Restore
+		context->IASetInputLayout(oldInputLayout.get());
+		context->IASetPrimitiveTopology(oldTopology);
+		context->VSSetShader(oldVS.get(), nullptr, 0);
+		context->PSSetShader(oldPS.get(), nullptr, 0);
+		context->VSSetShaderResources(0, 1, &oldVsSrv);
+		context->VSSetConstantBuffers(0, 1, &oldVsCb0);
+		context->RSSetState(oldRasterizer.get());
+		context->RSSetViewports(oldViewportCount, oldViewports);
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv.get());
+		context->OMSetDepthStencilState(oldDepthState.get(), oldStencilRef);
+		context->OMSetBlendState(oldBlend.get(), oldBlendFactor, oldSampleMask);
+
+		if (oldVsSrv)
+			oldVsSrv->Release();
+		if (oldVsCb0)
+			oldVsCb0->Release();
+		for (auto* rtv : oldRtvs)
+			if (rtv)
+				rtv->Release();
+	}
 }
 
 void ScreenSpaceDisplacementMapping::SaveSettings(json& o_json)
