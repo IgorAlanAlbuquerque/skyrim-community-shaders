@@ -59,9 +59,9 @@ struct ScreenSpaceDisplacementMapping : Feature
 	virtual bool HasDebugSection() const override { return true; }
 	/**
 	 * @brief Draws the Debug section: the debug view and its channels (Depth Offset, Protrusion, Contour, Relief,
-	 * SSGI Relief) with the silhouette coverage override, the SSGI depth test (active only while the menu is open),
-	 * the line reporting whether "Apply to Screen Space GI" is active or why not, and the moved-pixel count while
-	 * the silhouettes run.
+	 * SSGI Relief) with the silhouette coverage override and their colour legends, the SSGI depth test (active only
+	 * while the menu is open), the line reporting whether "Apply to Screen Space GI" is active or why not, and
+	 * the moved-pixel count while the silhouettes run.
 	 */
 	virtual void DrawDebugSection() override;
 

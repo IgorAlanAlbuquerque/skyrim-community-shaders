@@ -3,27 +3,31 @@
 //   blue = farther (recessed), black = no offset.
 // Mode 1, relief contour height (Masks2.z): green above the local mean (stones, C > 0), red below it (joints
 //   and a stone's lower edge, C < 0), brightness = |C| / VisualRange.
-// Mode 2, silhouette coverage: pixels claimed by the scatter pass, cyan where an extension shows the
-//   mirrored surface texture, and where it falls back to the edge pixel (the same SSDMSilhouette::ColourSource
-//   rule the gather applies) magenta when the mirrored pixel is off the surface's plane or the Edge texture
-//   source is selected, violet when it lies outside the render area; orange where a joint cuts in (dimmed when its
-//   background pixel is covered by an extension, so the gather leaves it as is), brighter the farther the
-//   relief reached; contour height shown dimly underneath for context. Red marks holes: unclaimed pixels
-//   between two extension claims on opposite sides (left-right, up-down or diagonal) that are in front of
-//   what the pixel shows, so the background shows through the extended area there. Yellow marks pixels
-//   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with
-//   temporal AA it is expected only along an extension's outer edge, which moves with the jitter.
+// Mode 2, silhouette coverage: pixels claimed by the scatter pass, coloured by where the extension takes its
+//   colour (the same SSDMSilhouette::ColourSource rule the gather applies): cyan the mirrored surface texture,
+//   blue the texture reflected back inside the part of the surface that stays on its plane (the mirror was off
+//   the plane or outside the render area), white the edge pixel because the Edge texture source is selected,
+//   magenta the edge pixel because the mirror is off the surface's plane with no on-plane span to reflect in,
+//   violet the edge pixel because the mirror lies outside the render area with no on-plane span; orange where a
+//   joint cuts in (dimmed when its background pixel is covered by an extension, so the gather leaves it as is),
+//   brighter the farther the relief reached; contour height shown dimly underneath for context. Red marks holes:
+//   unclaimed pixels between two extension claims on opposite sides (left-right, up-down or diagonal) that are in
+//   front of what the pixel shows, so the background shows through the extended area there. Yellow marks pixels
+//   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with temporal
+//   AA it is expected only along an extension's outer edge, which moves with the jitter.
 // Mode 3, contour (the scatter's decision, with its helpers: the height smoothed along the outline, the 5x5
 //   direction, a stone's background past its relief or on its own plane farther on past the Outline Depth Gap
 //   with its height capped by that depth step, the stone's column starting at the drawn surface as far as the
-//   relief moves it along the line of sight, Masks2.y): on outline pixels, green where a
-//   stone extends, red where a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by
-//   the claim probability of a far sub-pixel stone; grey where the scatter claims nothing there: a stone
-//   skipped as a stacked sheet, shorter than half a pixel near the camera, or whose column covers nothing past
-//   the outline, a cut skipped as sub-pixel, through a thin structure, with no background to mirror, or as a
-//   joint on a wall seen along its length (its background is the same surface farther on); blue where the
-//   outline's orientation cannot be trusted (thin, strongly curved, or cut off on both sides), so the scatter
-//   leaves it; other relief pixels dim green or red.
+//   relief moves it along the line of sight, Masks2.y): on outline pixels, green where a stone extends, red where
+//   a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by the claim probability of a
+//   far sub-pixel stone. Where the scatter claims nothing, one colour per reason, in the order it tests them:
+//   a stone skipped as a stacked sheet (or whose background lies outside the render area) yellow, shorter than
+//   half a pixel near the camera light grey, whose column covers nothing past the outline teal; a cut under one
+//   pixel dark grey, with no background to mirror (outside the render area) violet, on a wall seen along its
+//   length (its background is the same surface farther on) white, through a thin structure orange, whose first
+//   pixel past the outline is not background magenta. Blue where the outline's orientation cannot be trusted
+//   (thin, strongly curved, or cut off on both sides), so the scatter leaves it; other relief pixels dim green
+//   or red.
 // Mode 4, signed region relief, dilated to its diagonal neighbours (Masks2.z while ReliefDebug is set),
 //   brightness = |relief| / VisualRange, in game units: yellow for raised regions and blue for sunken ones
 //   below ReliefThreshold; green for raised regions (stones) and red for sunken ones (joints) that pass it,
@@ -91,7 +95,15 @@ bool IsHole(int2 pixel)
 /// Mode 3: the scatter's decision at a pixel (silhouetteScatter.cs.hlsl), with its claim probability instead of its per-frame noise
 float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 {
-	const float3 grey = 0.5;
+	// Why the scatter claims nothing, one colour per reason (file header, mode 3)
+	const float3 kStackedSheet = float3(1.0, 1.0, 0.0);
+	const float3 kSubPixelStone = 0.65;
+	const float3 kEmptyColumn = float3(0.0, 0.6, 0.6);
+	const float3 kSubPixelCut = 0.3;
+	const float3 kNoBackground = float3(0.55, 0.0, 1.0);
+	const float3 kAlongWall = float3(1.0, 1.0, 1.0);
+	const float3 kThinStructure = float3(1.0, 0.5, 0.0);
+	const float3 kNotBackground = float3(1.0, 0.0, 1.0);
 	float contour = storedContour * SilhouetteScale;
 	const float3 dim = contour < 0.0 ? float3(0.15, 0.0, 0.0) : (contour > 0.0 ? float3(0.0, 0.15, 0.0) : 0.0);
 	const float rawDepth = SceneDepth[pixel];
@@ -150,18 +162,18 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	if (delta > 0.0) {
 		// Stacked-sheet test on the pixel behind the outline, then the walk
 		if (!SSDMSilhouette::InRenderArea(behind) || SSDMSilhouette::IsStackedSheet(SceneDepth, behind, basePoint, normal, contour))
-			return grey;
+			return kStackedSheet;
 		const float reach = length(contourVector.xy);
 		// A sub-pixel stone near the camera that the scatter never claims; far away it claims in some frames
 		const float claimProbability = reach < 1.0 ? SSDMSilhouette::SubPixelClaimProbability(reach, basePoint.z) : 1.0;
 		if (claimProbability <= 0.0)
-			return grey;
+			return kSubPixelStone;
 		const float2 direction = reach > 1e-4 ? contourVector.xy / reach : outward;
 		const float steps = min(max(round(reach), 1.0), (float)min(MaxSilhouettePixels, 127u));
 		const float drawnOffset = SSDMSilhouette::ColumnDepthOffset(depthOffset, basePoint, normal, contour);
 		if (!SSDMSilhouette::ColumnClaimsAny(SceneDepth, pixel, direction, float2(-outward.y, outward.x), steps, reach, basePoint, normal,
 				SSDMSilhouette::DrawnDepth(basePoint.z, drawnOffset), SSDMSilhouette::DrawnDepth(contourVector.z, drawnOffset), outlineGap))
-			return grey;
+			return kEmptyColumn;
 		return float3(0.0, lerp(0.35, 1.0, saturate(reach / range)) * claimProbability, 0.0);
 	}
 
@@ -169,13 +181,17 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	// farther on), would split a thin structure, or its first mirrored pixel, the first background pixel past the
 	// outline (`behind`, which the outline pixel itself shows), is not background
 	const float cutPixels = -dot(contourVector.xy, outward);
-	if (cutPixels < 1.0 || !SSDMSilhouette::InRenderArea(behind) ||
-		SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(behind), SceneDepth[behind]), basePoint, normal))
-		return grey;
+	if (cutPixels < 1.0)
+		return kSubPixelCut;
+	if (!SSDMSilhouette::InRenderArea(behind))
+		return kNoBackground;
+	if (SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(behind), SceneDepth[behind]), basePoint, normal))
+		return kAlongWall;
 	const uint length = (uint)min(round(cutPixels), (float)min(MaxSilhouettePixels, 63u));
-	if (SSDMSilhouette::CutIsThin(SceneDepth, pixel, outward, length, basePoint.z, outlineGap, basePoint, normal) ||
-		!IsBackground(behind, basePoint.z, outlineGap))
-		return grey;
+	if (SSDMSilhouette::CutIsThin(SceneDepth, pixel, outward, length, basePoint.z, outlineGap, basePoint, normal))
+		return kThinStructure;
+	if (!IsBackground(behind, basePoint.z, outlineGap))
+		return kNotBackground;
 	return float3(lerp(0.35, 1.0, saturate(cutPixels / range)), 0.0, 0.0);
 }
 
@@ -234,17 +250,23 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 				uint reason = SSDMSilhouette::kColourOutside;
 				[branch] if (SSDMSilhouette::InRenderArea(source))
 					SSDMSilhouette::ColourSource(target, source, SceneDepth, Masks2Texture, reason);
-				float3 reasonColor = float3(1.0, 0.0, 1.0);  // off the surface's plane, or the Edge texture source
+				float3 reasonColor = float3(1.0, 0.0, 1.0);  // kColourOffPlane
 				if (reason == SSDMSilhouette::kColourMirrored)
 					reasonColor = float3(0.0, 1.0, 1.0);
+				else if (reason == SSDMSilhouette::kColourReflected)
+					reasonColor = float3(0.0, 0.5, 1.0);
+				else if (reason == SSDMSilhouette::kColourEdgeSetting)
+					reasonColor = float3(1.0, 1.0, 1.0);
 				else if (reason == SSDMSilhouette::kColourOutside)
 					reasonColor = float3(0.55, 0.0, 1.0);
 				color = reasonColor * lerp(0.35, 1.0, reach);
 			}
 		}
-		if (claim == SSDMSilhouette::kEmptyClaim && IsHole(int2(dispatchID)))
+		const bool claimed = claim != SSDMSilhouette::kEmptyClaim;
+		const bool changed = PreviousClaimsValid != 0 && claimed == (PreviousClaims[dispatchID] == SSDMSilhouette::kEmptyClaim);
+		if (!claimed && IsHole(int2(dispatchID)))
 			color = float3(1.0, 0.0, 0.0);
-		else if (PreviousClaimsValid != 0 && (claim == SSDMSilhouette::kEmptyClaim) != (PreviousClaims[dispatchID] == SSDMSilhouette::kEmptyClaim))
+		else if (changed)
 			color = float3(1.0, 1.0, 0.0);
 	}
 
