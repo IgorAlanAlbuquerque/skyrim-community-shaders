@@ -81,6 +81,26 @@ float2 GetParallaxCoords(float distance, float2 coords, float mipLevel, float3 v
 		const float maxSteps = 16;
 		uint numSteps = uint((maxSteps * (1.0 - nearBlendToFar)) + 0.5);
 		numSteps = clamp(numSteps, 4, max(4, uint(scale * maxSteps)));
+#if !defined(EM_PARALLAX_CUSTOM_HEIGHT)
+		// At grazing angles the ray crosses many texels per step and steps over thin joints, so the count follows
+		// the march's travel in texels of the mip it reads: one step per kTexelsPerStep texels, never below the
+		// count above (head-on views keep it) and at most kMaxAdaptiveSteps, twice the base count, which
+		// in-game tests showed is enough for continuous joints. The custom-height path keeps the count above.
+		const float kTexelsPerStep = 4.0;
+		const uint kMaxAdaptiveSteps = 32;
+#	if defined(LANDSCAPE)
+		const float marchTexDim = maxTexDim;
+		// The finest layer's mip: the one whose joints are thinnest in texels
+		const float marchMip = min(min(min(mipLevels[0], mipLevels[1]), min(mipLevels[2], mipLevels[3])), min(mipLevels[4], mipLevels[5]));
+#	else
+		uint2 marchTexSize;
+		tex.GetDimensions(marchTexSize.x, marchTexSize.y);
+		const float marchTexDim = (float)max(marchTexSize.x, marchTexSize.y);
+		const float marchMip = mipLevel;
+#	endif
+		const float travelTexels = length(viewDirTS.xy * maxHeight) * marchTexDim * exp2(-max(marchMip, 0.0));
+		numSteps = clamp((uint)ceil(travelTexels / kTexelsPerStep * (1.0 - nearBlendToFar)), numSteps, kMaxAdaptiveSteps);
+#endif
 		numSteps = (numSteps + 2) & ~3;
 
 		float stepSize = rcp(numSteps);
