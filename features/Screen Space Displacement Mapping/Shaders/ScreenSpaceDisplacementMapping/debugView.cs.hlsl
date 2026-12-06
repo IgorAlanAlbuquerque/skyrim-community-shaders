@@ -16,9 +16,9 @@
 //   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with temporal
 //   AA it is expected only along an extension's outer edge, which moves with the jitter.
 // Mode 3, contour (the scatter's decision, with its helpers: the height smoothed along the outline, the 5x5
-//   direction, a stone's background past its relief or on its own plane farther on past OwnPlaneStep with its
-//   height capped by that depth step, the stone's column starting at the drawn surface as far as the
-//   relief moves it along the line of sight, Masks2.y): on outline pixels, green where a stone extends, red where
+//   direction, a stone's background past its relief off its own plane, or with GrazingRelief also on its own
+//   plane farther on past OwnPlaneStep with its height capped by that depth step, the stone's column starting at
+//   the drawn surface as far as the relief moves it along the line of sight, Masks2.y): on outline pixels, green where a stone extends, red where
 //   a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by the claim probability of a
 //   far sub-pixel stone. Where the scatter claims nothing, one colour per reason, in the order it tests them:
 //   a stone skipped as a stacked sheet (or whose background lies outside the render area) yellow, shorter than
@@ -125,7 +125,8 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	float2 outward = 0.0;
 	float3 normal = float3(0.0, 0.0, -1.0);
 	if (contour > 0.0) {
-		// Stone: background past its relief or on its own plane farther on, which needs the normal first
+		// Stone: background past its relief off its own plane (with GrazingRelief, also its own plane farther on),
+		// which needs the normal first
 		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, pixel, basePoint.z, planeStep))
 			return dim;
 		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);

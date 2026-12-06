@@ -25,6 +25,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	DepthScale,
 	MaxDepthOffset,
 	EnableSilhouettes,
+	ExtendGrazingRelief,
 	SilhouetteScale,
 	MaxSilhouettePixels,
 	EdgeThresholdMin,
@@ -146,6 +147,13 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("silhouette_scale_tooltip"),
 								  "How far stones stand out past an outline and how deep joints cut into it. 1 matches the parallax height; 0 keeps the outline straight."));
+		}
+
+		ImGui::Checkbox(T(TKEY("extend_grazing_relief"), "Extend Relief on Grazing Surfaces"), &settings.ExtendGrazingRelief);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("extend_grazing_relief_tooltip"),
+								  "On walls and floors seen along their length, parallax alone draws the stones flat. This lets each stone extend "
+								  "over the surface behind it to give it volume. It changes how flat parallax surfaces look, so it is off by default."));
 		}
 
 		ImGui::SliderFloat(T(TKEY("relief_threshold"), "Relief Threshold"), &settings.ReliefThreshold, kMinReliefThreshold, kMaxReliefThreshold, "%.2f", ImGuiSliderFlags_AlwaysClamp);
@@ -429,7 +437,12 @@ void ScreenSpaceDisplacementMapping::LoadSettings(json& o_json)
 	                              o_json["ReliefRuleVersion"].get<uint>() :
 	                              0u;
 
-	settings = o_json;
+	// A malformed ExtendGrazingRelief falls back to off on its own; converting it would throw, and Feature::Load
+	// would then reset every SSDM setting
+	json sanitized = o_json;
+	if (sanitized.contains("ExtendGrazingRelief") && !sanitized["ExtendGrazingRelief"].is_boolean())
+		sanitized.erase("ExtendGrazingRelief");
+	settings = sanitized;
 	// Hand-edited configs may hold anything; keep the values inside the ranges the shaders expect
 	if (!std::isfinite(settings.DepthScale))
 		settings.DepthScale = Settings{}.DepthScale;
@@ -620,7 +633,8 @@ void ScreenSpaceDisplacementMapping::DrawSilhouettes()
 		.TextureSource = settings.SilhouetteTextureSource,
 		.StackGap = kStackGap,
 		.MovedPixelCapacity = movedPixelCapacity,
-		.WriteTargetSize = { static_cast<float>(depthDesc.Width), static_cast<float>(depthDesc.Height) } });
+		.WriteTargetSize = { static_cast<float>(depthDesc.Width), static_cast<float>(depthDesc.Height) },
+		.GrazingRelief = settings.ExtendGrazingRelief ? 1u : 0u });
 
 	const auto dispatchCount = Util::GetScreenDispatchCount(true);
 	ID3D11Buffer* cb0 = silhouetteCB->CB();

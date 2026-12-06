@@ -8,14 +8,17 @@
 // from the background in its 5x5 neighbourhood, so a stone extends as one block of one length and direction.
 // Stones (C > 0) extend it outwards, joints (C < 0) cut it inwards. Interior pixels never reach the outline,
 // so joints stay where the mesh puts them or recess, and an outline is never raised as a whole. For stones,
-// the background is anything past the stone's relief (a depth jump above twice C) or its own surface farther
-// on, seen at about 63 degrees or more from facing the camera (a depth step above two pixel widths, or the
-// Outline Depth Gap far away: SSDMSilhouette::OwnPlaneStep, IsStoneBackground), so on a wall seen along its
-// length each stone covers the wall behind it as it would in reality, from the camera to the wall's far end,
-// its tallest pixels at the same depth step as its rim. Its height is then capped at half that step, the most
-// the relief gap lets act there, so as a surface turns towards its length its stones grow continuously from
-// about one pixel to full height, at any distance, instead of appearing whole at one angle or one distance.
-// Joints cut only where the object really ends. An outline pixel acts only where its surface's orientation can
+// the background is anything past the stone's relief (a depth jump above twice C) that is not the stone's own
+// surface farther on (SSDMSilhouette::IsStoneBackground), so a stone extends only where its surface really ends
+// and parallax alone draws a wall seen along its length. With Extend Relief on Grazing Surfaces
+// (GrazingRelief), an aesthetic choice, the stone's own surface farther on counts too, seen at about
+// 63 degrees or more from facing the camera (a depth step above two pixel widths, or the Outline Depth Gap far
+// away: SSDMSilhouette::OwnPlaneStep), so on a wall seen along its length each stone covers the wall behind it
+// as it would in reality, from the camera to the wall's far end, its tallest pixels at the same depth step as
+// its rim. Its height is then capped at half the largest such step, the most the relief gap lets act there, so
+// as a surface turns towards its length its stones grow continuously from about one pixel to full height, at
+// any distance, instead of appearing whole at one angle or one distance. Joints cut only where the object
+// really ends. An outline pixel acts only where its surface's orientation can
 // be rebuilt from depth: on surfaces seen at moderate angles by the depth step to its neighbours, and on a plane
 // seen edge-on, at any angle and distance, by the plane its neighbours continue (SSDMSilhouette::PlanarSide), so
 // a corridor wall extends all along its length. The movement follows where the relief column really points on
@@ -93,8 +96,9 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 	float2 outward;
 	float3 normal;
 	if (contour > 0.0) {
-		// Stone: its background is anything past its relief, or its own plane farther on past OwnPlaneStep
-		// (SSDMSilhouette::IsStoneBackground), so the plane test needs the normal first. Most relief pixels lie
+		// Stone: its background is anything past its relief off its own plane, or with GrazingRelief also its own
+		// plane farther on past OwnPlaneStep (SSDMSilhouette::IsStoneBackground), so the plane test needs the
+		// normal first. Most relief pixels lie
 		// inside their surface and leave at the 8-neighbour pre-check, before the normal
 		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, source, basePoint.z, planeStep))
 			return;
@@ -106,9 +110,10 @@ bool IsBackground(int2 pixel, float outlineDepth, float outlineGap)
 			return;
 		// One height per stone along the outline: the smoothed height drives every later step
 		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, source, contour, basePoint.z, footprint, outward, normal, outlineGap);
-		// At most the height the relief gap lets act at this depth step: on its own plane a stone acts as a whole
-		// from the step its rim acts at and grows to full height as the surface turns towards its length, rather
-		// than appearing whole at one angle; a background past the relief (step > 2C) leaves the height as is
+		// At most the height the relief gap lets act at this depth step: on its own plane (GrazingRelief) a stone
+		// acts as a whole from the step its rim acts at and grows to full height as the surface turns towards its
+		// length, rather than appearing whole at one angle; a background past the relief (step > 2C) leaves the
+		// height as is
 		contour = min(contour, largestStep / max(EdgeThresholdScale, 1e-3));
 		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
 	} else {

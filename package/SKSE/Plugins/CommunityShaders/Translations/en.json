@@ -3751,6 +3751,8 @@
     "feature.screen_space_displacement_mapping.enable_silhouettes_tooltip": "Extends the outlines of parallax-mapped surfaces with their relief: bricks and stones stand out past an edge while the joints between them stay recessed. The extensions continue the surface's texture and are lit, shaded and occluded at their own position like the rest of the scene. Enabling it needs a restart if the game was started with it off.",
     "feature.screen_space_displacement_mapping.enable_ssgi_depth": "Apply to Screen Space GI",
     "feature.screen_space_displacement_mapping.enable_ssgi_depth_tooltip": "Screen Space GI computes ambient occlusion and indirect lighting on the depth of the parallax relief instead of the flat polygon, so joints and crevices between bricks and stones darken. It shows mostly in shade and interiors: direct sunlight is not occluded by it.",
+    "feature.screen_space_displacement_mapping.extend_grazing_relief": "Extend Relief on Grazing Surfaces",
+    "feature.screen_space_displacement_mapping.extend_grazing_relief_tooltip": "On walls and floors seen along their length, parallax alone draws the stones flat. This lets each stone extend over the surface behind it to give it volume. It changes how flat parallax surfaces look, so it is off by default.",
     "feature.screen_space_displacement_mapping.key_feature_1": "Exact per-pixel depth from Extended Materials' parallax",
     "feature.screen_space_displacement_mapping.key_feature_2": "Screen Space GI ambient occlusion and indirect lighting follow the relief",
     "feature.screen_space_displacement_mapping.key_feature_3": "No extra passes: the depth comes from the parallax already computed",

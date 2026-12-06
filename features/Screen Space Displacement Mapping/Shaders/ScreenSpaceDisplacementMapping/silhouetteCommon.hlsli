@@ -21,6 +21,8 @@ cbuffer SilhouetteCB : register(b0)
 	float StackGap;           // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
 	uint MovedPixelCapacity;  // entries the moved-pixel list holds; the write culls entries at or past it
 	float2 WriteTargetSize;   // main depth texture's size in pixels, the write pass's viewport
+	uint GrazingRelief;       // 1: stones extend over their own plane farther on (ScreenSpaceDisplacementMapping::Settings::ExtendGrazingRelief)
+	float3 pad;
 };
 
 namespace SSDMSilhouette
@@ -395,16 +397,19 @@ namespace SSDMSilhouette
 
 	// Slope, as the view-depth step between neighbouring pixels over the width of one pixel (about the tangent of
 	// the angle between the surface's normal and the line of sight), from which a stone's own plane farther on
-	// counts as its background at any distance: about 63 degrees from facing the camera. There the height cap of
-	// the scatter (half the depth step) lets a stone reach about one pixel, and it grows with the slope.
+	// counts as its background at any distance while GrazingRelief is set: about 63 degrees from facing the camera.
+	// There the height cap of the scatter (half the depth step) lets a stone reach about one pixel, and it grows
+	// with the slope.
 	static const float kOwnPlaneSlope = 2.0;
 
 	/**
 	 * Smallest view-depth step past which a pixel on a stone's own plane farther on is its background
-	 * (IsStoneBackground), for a stone pixel whose pixel width is `footprint`: kOwnPlaneSlope pixel widths, so
-	 * the rule follows the angle at which the surface is seen and not its distance (near the camera a grazing
-	 * wall's steps are a fraction of a game unit), and never more than the Outline Depth Gap and DepthBias, the
-	 * step that counts at any slope far away.
+	 * (IsStoneBackground, only while GrazingRelief is set), for a stone pixel whose pixel width is `footprint`:
+	 * kOwnPlaneSlope pixel widths, so the rule follows the angle at which the surface is seen and not its distance
+	 * (near the camera a grazing wall's steps are a fraction of a game unit), and never more than the Outline Depth
+	 * Gap and DepthBias, the step that counts at any slope far away. Whatever GrazingRelief says, it is also the
+	 * threshold of the HasFartherNeighbour pre-check and bounds the column's depth bias in ColumnCovers, which act
+	 * at real outlines too.
 	 */
 	float OwnPlaneStep(float footprint)
 	{
@@ -412,22 +417,33 @@ namespace SSDMSilhouette
 	}
 
 	/**
-	 * Whether a position rebuilt from depth lies past a stone's outline at `basePoint` (spec 012 R2): either past
-	 * the stone's relief, farther than the outline by more than DepthBias and `outlineGap` (StoneOutlineGap: a
-	 * surface lying within the stone's own height behind it is not one it extends over), or on the stone's own
-	 * plane farther on (ContinuesPlane: a surface seen along its length) by more than `planeStep`
-	 * (OwnPlaneStep). On its own plane every pixel of a stone takes the step its low rim already takes, so its
-	 * tallest pixels act wherever its rim does; the column's depth test decides what the stone hides there.
+	 * Whether a position rebuilt from depth lies past a stone's outline at `basePoint` (spec 012 R2, spec 015 R2).
+	 *
+	 * Without GrazingRelief (Extend Relief on Grazing Surfaces off, the default) only what lies past the stone's
+	 * relief counts: farther than the outline by more than DepthBias and `outlineGap` (StoneOutlineGap: a surface
+	 * lying within the stone's own height behind it is not one it extends over), and not on the stone's own plane
+	 * farther on (ContinuesPlane), at any depth step. A wall seen along its length then never counts as its own
+	 * background, near or far, so a stone extends only past where its surface really ends, as joints already cut
+	 * only there, and parallax alone draws the surface's face.
+	 *
+	 * With GrazingRelief, either past the stone's relief as above but on any plane, or on the stone's own plane
+	 * farther on by more than `planeStep` (OwnPlaneStep). On its own plane every pixel of a stone takes the step
+	 * its low rim already takes, so its tallest pixels act wherever its rim does; the column's depth test decides
+	 * what the stone hides there. Stones then extend over the surface behind them, an aesthetic choice that gives
+	 * them the volume parallax flattens at grazing angles.
 	 */
 	bool IsStoneBackground(float3 position, float3 basePoint, float3 normal, float outlineGap, float planeStep)
 	{
 		const float depthStep = position.z - basePoint.z;
-		return (depthStep > DepthBias && depthStep > outlineGap) || (depthStep > planeStep && ContinuesPlane(position, basePoint, normal));
+		const bool pastRelief = depthStep > DepthBias && depthStep > outlineGap;
+		const bool ownPlane = ContinuesPlane(position, basePoint, normal);
+		return GrazingRelief != 0 ? (pastRelief || (depthStep > planeStep && ownPlane)) : (pastRelief && !ownPlane);
 	}
 
 	/**
 	 * Whether some 8-neighbour of a stone pixel lies farther than it by more than `planeStep` (OwnPlaneStep), the
-	 * smallest step IsStoneBackground accepts, so a pixel without such a neighbour is no stone outline, and
+	 * smallest step IsStoneBackground accepts with GrazingRelief (without it the smallest is larger, so the test
+	 * stays conservative), so a pixel without such a neighbour is no stone outline, and
 	 * pixels inside surfaces seen at moderate angles leave after these 8 taps, before their normal is rebuilt.
 	 */
 	bool HasFartherNeighbour(Texture2D<float> sceneDepth, int2 pixel, float centerDepth, float planeStep)
@@ -498,8 +514,9 @@ namespace SSDMSilhouette
 	 * Whether a stone's column covers the pixel at view position `position` (spec 001 R3): the column passes in
 	 * front of what is there, by DepthBias or, nearer the camera where depth is finer, by `planeStep`
 	 * (OwnPlaneStep) when that is smaller, and what is there lies past the outline (IsStoneBackground) rather
-	 * than on the stone's own surface within the Outline Depth Gap. Pixels the column passes behind (a nearer
-	 * object) or over its own surface are not covered, and the walk goes on. `basePoint` is the outline's polygon
+	 * than on the stone's own surface within the Outline Depth Gap, or, without GrazingRelief, on its own plane
+	 * farther on. Pixels the column passes behind (a nearer object) or over its own surface are not covered, and
+	 * the walk goes on. `basePoint` is the outline's polygon
 	 * point, which its neighbours in the depth buffer are compared with.
 	 */
 	bool ColumnCovers(float3 position, float columnDepth, float3 basePoint, float3 normal, float outlineGap, float planeStep)

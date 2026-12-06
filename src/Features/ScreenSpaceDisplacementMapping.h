@@ -148,6 +148,7 @@ struct ScreenSpaceDisplacementMapping : Feature
 		float DepthScale = 1.0f;                      // Multiplier on the parallax depth offset as Screen Space GI sees it
 		float MaxDepthOffset = 32.0f;                 // Clamp on the offset, in game units
 		bool EnableSilhouettes = true;                // Extend relief outlines; enabling it needs a restart if the game started with it off
+		bool ExtendGrazingRelief = false;             // Stones extend over their own surface farther on (walls and floors seen along their length); an aesthetic choice, off by default
 		float SilhouetteScale = 1.0f;                 // Multiplier on the protrusion height
 		uint MaxSilhouettePixels = 64;                // Longest column walk, in pixels
 		float EdgeThresholdMin = 2.5f;                // Smallest depth jump, game units, that counts as an outline
@@ -213,6 +214,8 @@ private:
 		float StackGap;           // multiple of max(|C|, EdgeThresholdMin) within which a parallel surface just behind an outline is a stacked sheet
 		uint MovedPixelCapacity;  // entries movedPixels holds; the write culls entries at or past it
 		float2 WriteTargetSize;   // main depth texture's size in pixels, the write pass's viewport
+		uint GrazingRelief;       // Settings::ExtendGrazingRelief: 1 lets stones extend over their own plane farther on
+		float pad[3];
 	};
 	STATIC_ASSERT_ALIGNAS_16(SilhouetteCB);
 
@@ -231,9 +234,11 @@ private:
 	/**
 	 * @brief Entries in the moved-pixel list per this many render pixels: up to one pixel in 4 may move.
 	 *
-	 * On a wall or floor seen at a grazing angle every stone extends over the surface behind it, so extensions can
-	 * cover most of such a surface; the gather appends roughly in dispatch order, so a full list drops the
-	 * extensions of the screen's lower part. 14 bytes per render pixel (29 MB at 1080p, 116 MB at 4K).
+	 * With Extend Relief on Grazing Surfaces on, every stone of a wall or floor seen at a grazing angle extends over
+	 * the surface behind it, so extensions can cover most of such a surface; the gather appends roughly in dispatch
+	 * order, so a full list drops the extensions of the screen's lower part. The list keeps this size with the
+	 * option off, since it can be turned on at runtime and the list is allocated with the targets. 14 bytes per
+	 * render pixel (29 MB at 1080p, 116 MB at 4K).
 	 */
 	static constexpr uint kMovedPixelsPerEntryDivisor = 4;
 	/** @brief Bytes per moved-pixel entry; mirrors SSDMSilhouette::MovedPixel in silhouetteCommon.hlsli. */
