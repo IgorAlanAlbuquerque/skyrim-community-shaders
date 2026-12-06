@@ -3778,7 +3778,7 @@
     "feature.screen_space_displacement_mapping.silhouette_texture_edge": "Edge",
     "feature.screen_space_displacement_mapping.silhouette_texture_mirrored": "Mirrored",
     "feature.screen_space_displacement_mapping.silhouette_texture_source": "Silhouette Texture",
-    "feature.screen_space_displacement_mapping.silhouette_texture_source_tooltip": "Where extended relief takes its texture from. Mirrored continues the surface's own texture past the outline; Edge repeats the edge pixel (sharper only on flat-coloured surfaces).",
+    "feature.screen_space_displacement_mapping.silhouette_texture_source_tooltip": "Where extended relief takes its texture from. Edge, the default, repeats the edge pixel, which stays solid and sharp; Mirrored continues the surface's own texture past the outline, reflecting it back and forth inside the part of the surface that stays on its plane.",
     "feature.screen_space_displacement_mapping.silhouettes": "Silhouettes",
     "feature.screen_space_displacement_mapping.silhouettes_restart_to_enable": "Requires restart to enable silhouettes.",
     "feature.screen_space_displacement_mapping.ssgi_depth_active": "Apply to Screen Space GI: active.",

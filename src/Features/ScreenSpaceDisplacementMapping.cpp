@@ -180,8 +180,9 @@ void ScreenSpaceDisplacementMapping::DrawSettings()
 			settings.SilhouetteTextureSource = static_cast<uint>(std::clamp(textureSource, 0, static_cast<int>(kSilhouetteTextureEdge)));
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("silhouette_texture_source_tooltip"),
-								  "Where extended relief takes its texture from. Mirrored continues the surface's own texture past the outline; "
-								  "Edge repeats the edge pixel (sharper only on flat-coloured surfaces)."));
+								  "Where extended relief takes its texture from. Edge, the default, repeats the edge pixel, which stays solid and sharp; "
+								  "Mirrored continues the surface's own texture past the outline, reflecting it back and forth inside the part of the surface "
+								  "that stays on its plane."));
 		}
 
 		ImGui::SliderFloat(T(TKEY("edge_threshold_min"), "Outline Depth Gap"), &settings.EdgeThresholdMin, kMinEdgeThreshold, kMaxEdgeThreshold, "%.1f", ImGuiSliderFlags_AlwaysClamp);

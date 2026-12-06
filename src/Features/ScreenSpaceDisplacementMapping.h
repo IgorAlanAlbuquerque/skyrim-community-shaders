@@ -154,7 +154,7 @@ struct ScreenSpaceDisplacementMapping : Feature
 		float MaxDistance = 4096.0f;                  // No silhouettes beyond this view depth, game units
 		float ReliefThreshold = 0.25f;                // Game units a region must stand out from its local mean before it can extend an outline
 		uint ReliefNeighbourhood = 5;                 // Mip of the local relief mean above a 2K-equivalent map: 5 averages the map down to 64 texels, each step doubles the area
-		uint SilhouetteTextureSource = 1;             // Where extended relief takes its colour: 0 Mirrored, 1 Edge
+		uint SilhouetteTextureSource = 1;             // Where extended relief takes its colour: 0 Mirrored, 1 Edge (default)
 		uint ReliefRuleVersion = kReliefRuleVersion;  // Schema version of the saved settings; drives the one-time migration in LoadSettings
 	} settings;
 

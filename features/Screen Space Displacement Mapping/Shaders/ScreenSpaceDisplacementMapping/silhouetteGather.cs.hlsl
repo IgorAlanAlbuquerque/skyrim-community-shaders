@@ -12,9 +12,10 @@
 //   It is left as is when that pixel is itself covered by an extension, whose values are not the background's;
 // - an extension shows its outline pixel's relief. Every material target (Main, normal/roughness, albedo,
 //   specular, reflectance, Masks, Masks2) comes from the pixel mirrored into the surface at the same distance from
-//   the outline (SSDMSilhouette::ColourSource), so the extension continues the surface's own texture; it falls
-//   back to the outline pixel where the mirror leaves the surface's plane or the view, or when the Edge texture
-//   source is selected. The motion vector comes from the outline pixel, so TAA and upscalers reproject one
+//   the outline (SSDMSilhouette::ColourSource), so the extension continues the surface's own texture; where the
+//   mirror leaves the surface's plane or the view, the texture is reflected back inside the part of the surface
+//   that stays on its plane, and only when that part is under a pixel, or when the Edge texture source is
+//   selected, does it take the outline pixel. The motion vector comes from the outline pixel, so TAA and upscalers reproject one
 //   extension with its surface. The depth is the column's, from the claim word.
 //
 // Nothing is written to the G-buffer during this pass, so every read sees the unmoved values without copies: a

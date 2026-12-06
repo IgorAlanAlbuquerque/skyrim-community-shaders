@@ -617,41 +617,87 @@ namespace SSDMSilhouette
 	// Why ColourSource chose its pixel (the Coverage debug view colours extensions by it)
 	static const uint kColourMirrored = 0;     // the mirrored pixel, on the surface's plane
 	static const uint kColourEdgeSetting = 1;  // the outline pixel: the Edge texture source is selected
-	static const uint kColourOutside = 2;      // the outline pixel: the mirrored pixel lies outside the render area
-	static const uint kColourOffPlane = 3;     // the outline pixel: the mirrored pixel is off the surface's plane
+	static const uint kColourOutside = 2;      // the outline pixel: the mirror lies outside the render area, no on-plane span
+	static const uint kColourOffPlane = 3;     // the outline pixel: the mirror is off the surface's plane, no on-plane span
+	static const uint kColourReflected = 4;    // folded inside the on-plane span along the mirror line
+
+	/// Probes ColourSource's binary search takes for the on-plane span along the mirror line (span to 1/128 of the distance)
+	static const uint kReflectSearchSteps = 7;
 
 	/**
-	 * Pixel whose colour an extended pixel shows (research R2/R3 of spec 003, R3 of spec 012).
+	 * Pixel whose colour an extended pixel shows (research R2/R3 of spec 003, R3 of spec 012, R6 of spec 014).
 	 *
-	 * Mirrored: the pixel at the same distance inside the outline as `target` lies outside it,
-	 * s = source + (source - target), so the extension continues the surface's own texture at 1:1 density.
+	 * Mirrored: the pixel at the same distance d inside the outline as `target` lies outside it,
+	 * mirror = source + (source - target), so the extension continues the surface's own texture at 1:1 density.
 	 * It is used when it is inside the render area and on the plane of `source`'s surface. The gather reads
 	 * its values before anything is moved, so a mirror claimed by another extension still shows what the scene
 	 * drew there: on a surface seen along its length, nearer stones extend over the mirror, which is
 	 * still this stone's surface. The plane test refuses background and other objects; rather than a view-depth
 	 * difference, it keeps working on surfaces seen at grazing angles, where depth changes quickly along the
 	 * surface, and it allows kPlaneSlack per game unit of distance for the error of a normal rebuilt from depth,
-	 * since one pixel spans many units of a grazing face. Otherwise, or when TextureSource is Edge, the
-	 * extension's own outline pixel `source` is returned; `reason` says which case applied.
-	 * `source` always has a valid normal: the scatter only extends outlines where ReconstructNormal succeeds,
-	 * and never on the render area's one-pixel frame.
+	 * since one pixel spans many units of a grazing face.
+	 *
+	 * When the mirror fails the plane test or lies outside the render area, a binary search (kReflectSearchSteps
+	 * probes, the same test) finds the on-plane span L along the mirror line, from `source` inward, and d is folded
+	 * into [0, L] as a triangle wave of period 2L: the texture is reflected back and forth inside the part of the
+	 * surface that stays on its plane, so a narrow face or a face cut by the view still gives texture rather than
+	 * a stripe. The search assumes the line leaves the plane once; a pixel past a gap in the face counts as off.
+	 * Only when L is under one pixel, or when TextureSource is Edge, is the extension's own outline pixel `source`
+	 * returned. `reason` says which case applied. `source` always has a valid normal: the scatter only extends
+	 * outlines where ReconstructNormal succeeds, and never on the render area's one-pixel frame.
 	 */
 	int2 ColourSource(int2 target, int2 source, Texture2D<float> sceneDepth, Texture2D<float4> masks2, out uint reason)
 	{
-		const int2 mirror = source + (source - target);
-		reason = TextureSource == kTextureSourceMirrored ? kColourOutside : kColourEdgeSetting;
-		// Nested condition: the load at `mirror` must follow the bounds check
-		[branch] if (TextureSource == kTextureSourceMirrored && InRenderArea(mirror))
+		reason = kColourEdgeSetting;
+		int2 result = source;
+		[branch] if (TextureSource == kTextureSourceMirrored)
 		{
 			const float3 basePoint = ViewPosition(float2(source), sceneDepth[source]);
-			const float3 mirrorPoint = ViewPosition(float2(mirror), sceneDepth[mirror]);
 			float3 normal;
 			ReconstructNormal(sceneDepth, source, basePoint, normal);
-			const float3 offset = mirrorPoint - basePoint;
-			const float threshold = max(max(EdgeThresholdMin, EdgeThresholdScale * abs(masks2[source].z) * SilhouetteScale), kPlaneSlack * length(offset));
-			reason = abs(dot(offset, normal)) <= threshold ? kColourMirrored : kColourOffPlane;
+			const float minThreshold = max(EdgeThresholdMin, EdgeThresholdScale * abs(masks2[source].z) * SilhouetteScale);
+			const int2 mirror = source + (source - target);
+			reason = kColourOutside;
+			// Nested condition: the load at `mirror` must follow the bounds check
+			[branch] if (InRenderArea(mirror))
+			{
+				const float3 offset = ViewPosition(float2(mirror), sceneDepth[mirror]) - basePoint;
+				reason = abs(dot(offset, normal)) <= max(minThreshold, kPlaneSlack * length(offset)) ? kColourMirrored : kColourOffPlane;
+			}
+			if (reason == kColourMirrored) {
+				result = mirror;
+			} else {
+				const float2 inward = float2(source - target);
+				const float distance = length(inward);
+				const float2 direction = inward / max(distance, 1e-4);
+				float onPlane = 0.0;
+				float offPlane = distance;
+				[loop] for (uint i = 0; i < kReflectSearchSteps; ++i)
+				{
+					const float middle = 0.5 * (onPlane + offPlane);
+					const int2 probe = source + int2(round(direction * middle));
+					bool probeOnPlane = false;
+					[branch] if (InRenderArea(probe))
+					{
+						const float3 offset = ViewPosition(float2(probe), sceneDepth[probe]) - basePoint;
+						probeOnPlane = abs(dot(offset, normal)) <= max(minThreshold, kPlaneSlack * length(offset));
+					}
+					if (probeOnPlane)
+						onPlane = middle;
+					else
+						offPlane = middle;
+				}
+				[branch] if (onPlane >= 1.0)
+				{
+					// Triangle wave: distance folded into [0, onPlane]
+					float folded = fmod(distance, 2.0 * onPlane);
+					folded = folded > onPlane ? 2.0 * onPlane - folded : folded;
+					result = source + int2(round(direction * folded));
+					reason = kColourReflected;
+				}
+			}
 		}
-		return reason == kColourMirrored ? mirror : source;
+		return result;
 	}
 
 	/**
