@@ -228,8 +228,14 @@ private:
 	/** @brief Creates the write pass's depth-stencil, blend and rasterizer states once. */
 	void EnsureSilhouetteWriteStates();
 
-	/** @brief Entries in the moved-pixel list per this many render pixels: up to one pixel in 16 may move. */
-	static constexpr uint kMovedPixelsPerEntryDivisor = 16;
+	/**
+	 * @brief Entries in the moved-pixel list per this many render pixels: up to one pixel in 4 may move.
+	 *
+	 * On a wall or floor seen at a grazing angle every stone extends over the surface behind it, so extensions can
+	 * cover most of such a surface; the gather appends roughly in dispatch order, so a full list drops the
+	 * extensions of the screen's lower part. 14 bytes per render pixel (29 MB at 1080p, 116 MB at 4K).
+	 */
+	static constexpr uint kMovedPixelsPerEntryDivisor = 4;
 	/** @brief Bytes per moved-pixel entry; mirrors SSDMSilhouette::MovedPixel in silhouetteCommon.hlsli. */
 	static constexpr uint kMovedPixelStride = 56;
 	/** @brief Staging buffers the list's count rotates through, so reading one never waits on the GPU. */

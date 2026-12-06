@@ -3762,6 +3762,7 @@
     "feature.screen_space_displacement_mapping.max_silhouette_pixels": "Max Silhouette Length",
     "feature.screen_space_displacement_mapping.max_silhouette_pixels_tooltip": "Longest distance, in pixels, a stone may extend past an outline; joints cut in by at most this or 63 px, whichever is smaller. Higher values cost more where large relief meets an outline up close.",
     "feature.screen_space_displacement_mapping.moved_pixels": "Moved pixels this frame: {count} of {capacity}",
+    "feature.screen_space_displacement_mapping.moved_pixels_full": "The moved-pixel list is full: extensions past its capacity, mostly in the lower part of the screen, are dropped this frame.",
     "feature.screen_space_displacement_mapping.name": "Screen Space Displacement Mapping",
     "feature.screen_space_displacement_mapping.relief_neighbourhood": "Relief Neighbourhood",
     "feature.screen_space_displacement_mapping.relief_neighbourhood_tooltip": "Size of the area a point is compared with, each step doubling it. Raise it if large flat bricks only extend near their joints; lower it if smooth objects such as tree trunks start to fringe.",

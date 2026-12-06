@@ -275,6 +275,8 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 													   { { "count", std::to_string(lastMovedPixelCount) }, { "capacity", std::to_string(movedPixelCapacity) } },
 													   "Moved pixels this frame: {count} of {capacity}")
 				.c_str());
+		if (lastMovedPixelCount >= movedPixelCapacity)
+			Util::Text::WrappedWarning("%s", T(TKEY("moved_pixels_full"), "The moved-pixel list is full: extensions past its capacity, mostly in the lower part of the screen, are dropped this frame."));
 	}
 
 	if (debugViewShaderFailed)
