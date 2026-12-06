@@ -228,6 +228,7 @@ void ScreenSpaceDisplacementMapping::DrawDebugSection()
 		"On an outline, a stone's bump spans its green plus the red of the joint beside it: its height above that joint. "
 		"Coverage: pixels silhouettes added to outlines (lit at their own position like the rest of the scene), cyan where they continue the surface's texture, blue where the texture is reflected back inside the part of the surface that stays on its plane, "
 		"white where they repeat the edge pixel because Edge is selected, magenta because the surface to mirror turns away, violet because it lies outside the view, orange where a joint cuts in; "
+		"striped where stones extend over their own surface farther on, drawn only with Extend Relief on Grazing Surfaces; "
 		"red marks holes where the background shows between extensions, yellow pixels whose coverage changed since the last frame (with temporal AA, expected only along an extension's outer edge). "
 		"Contour: on outlines, green where a stone extends, red where a joint cuts in, blue where the surface's orientation cannot be trusted (thin, curved or cut off on both sides). "
 		"A skipped stone shows yellow for a sheet just behind, light grey when under half a pixel near the camera, teal when its column covers nothing; "

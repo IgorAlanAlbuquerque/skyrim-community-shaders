@@ -10,7 +10,9 @@
 //   magenta the edge pixel because the mirror is off the surface's plane with no on-plane span to reflect in,
 //   violet the edge pixel because the mirror lies outside the render area with no on-plane span; orange where a
 //   joint cuts in (dimmed when its background pixel is covered by an extension, so the gather leaves it as is),
-//   brighter the farther the relief reached; contour height shown dimly underneath for context. Red marks holes:
+//   brighter the farther the relief reached; contour height shown dimly underneath for context. Extensions over
+//   their stone's own surface farther on, which only Extend Relief on Grazing Surfaces (GrazingRelief) draws, are
+//   striped with dark diagonal bands over their colour. Red marks holes:
 //   unclaimed pixels between two extension claims on opposite sides (left-right, up-down or diagonal) that are in
 //   front of what the pixel shows, so the background shows through the extended area there. Yellow marks pixels
 //   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with temporal
@@ -262,6 +264,18 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 				else if (reason == SSDMSilhouette::kColourOutside)
 					reasonColor = float3(0.55, 0.0, 1.0);
 				color = reasonColor * lerp(0.35, 1.0, reach);
+				// A target on its stone's own plane farther on was claimed only because GrazingRelief is set: without it
+				// SSDMSilhouette::IsStoneBackground refuses that plane. The scene depth is still unmoved here, so the
+				// normal is the one the scatter rebuilt. Dark diagonal bands keep the colour source readable.
+				[branch] if (SSDMSilhouette::InRenderArea(source))
+				{
+					const float3 sourcePoint = SSDMSilhouette::ViewPosition(float2(source), SceneDepth[source]);
+					float3 sourceNormal;
+					if (SSDMSilhouette::ReconstructNormal(SceneDepth, source, sourcePoint, sourceNormal) &&
+						SSDMSilhouette::ContinuesPlane(SSDMSilhouette::ViewPosition(float2(target), SceneDepth[target]), sourcePoint, sourceNormal) &&
+						((((uint)target.x + (uint)target.y) >> 2) & 1) != 0)
+						color *= 0.2;
+				}
 			}
 		}
 		const bool claimed = claim != SSDMSilhouette::kEmptyClaim;
