@@ -393,28 +393,46 @@ namespace SSDMSilhouette
 		return abs(dot(offset, normal)) <= max(kStackMinOffset * EdgeThresholdMin, kPlaneSlack * length(offset));
 	}
 
+	// Slope, as the view-depth step between neighbouring pixels over the width of one pixel (about the tangent of
+	// the angle between the surface's normal and the line of sight), from which a stone's own plane farther on
+	// counts as its background at any distance: about 63 degrees from facing the camera. There the height cap of
+	// the scatter (half the depth step) lets a stone reach about one pixel, and it grows with the slope.
+	static const float kOwnPlaneSlope = 2.0;
+
 	/**
-	 * Whether a position rebuilt from depth lies past a stone's outline at `basePoint` (spec 012 R2): farther than
-	 * the outline by more than DepthBias and the Outline Depth Gap, and either past the stone's relief
-	 * (`outlineGap`, StoneOutlineGap: a surface lying within the stone's own height behind it is not one it
-	 * extends over) or on the stone's own plane farther on (ContinuesPlane: a surface seen along its length). On
-	 * its own plane every pixel of a stone takes the step its low rim already takes, so its tallest pixels act
-	 * wherever its rim does; the column's depth test decides what the stone hides there.
+	 * Smallest view-depth step past which a pixel on a stone's own plane farther on is its background
+	 * (IsStoneBackground), for a stone pixel whose pixel width is `footprint`: kOwnPlaneSlope pixel widths, so
+	 * the rule follows the angle at which the surface is seen and not its distance (near the camera a grazing
+	 * wall's steps are a fraction of a game unit), and never more than the Outline Depth Gap and DepthBias, the
+	 * step that counts at any slope far away.
 	 */
-	bool IsStoneBackground(float3 position, float3 basePoint, float3 normal, float outlineGap)
+	float OwnPlaneStep(float footprint)
 	{
-		const float depthStep = position.z - basePoint.z;
-		return depthStep > DepthBias && depthStep > EdgeThresholdMin && (depthStep > outlineGap || ContinuesPlane(position, basePoint, normal));
+		return min(max(EdgeThresholdMin, DepthBias), kOwnPlaneSlope * footprint);
 	}
 
 	/**
-	 * Whether some 8-neighbour of a stone pixel lies farther than it by more than the Outline Depth Gap and
-	 * DepthBias. IsStoneBackground needs as much, so a pixel without such a neighbour is no stone outline, and
+	 * Whether a position rebuilt from depth lies past a stone's outline at `basePoint` (spec 012 R2): either past
+	 * the stone's relief, farther than the outline by more than DepthBias and `outlineGap` (StoneOutlineGap: a
+	 * surface lying within the stone's own height behind it is not one it extends over), or on the stone's own
+	 * plane farther on (ContinuesPlane: a surface seen along its length) by more than `planeStep`
+	 * (OwnPlaneStep). On its own plane every pixel of a stone takes the step its low rim already takes, so its
+	 * tallest pixels act wherever its rim does; the column's depth test decides what the stone hides there.
+	 */
+	bool IsStoneBackground(float3 position, float3 basePoint, float3 normal, float outlineGap, float planeStep)
+	{
+		const float depthStep = position.z - basePoint.z;
+		return (depthStep > DepthBias && depthStep > outlineGap) || (depthStep > planeStep && ContinuesPlane(position, basePoint, normal));
+	}
+
+	/**
+	 * Whether some 8-neighbour of a stone pixel lies farther than it by more than `planeStep` (OwnPlaneStep), the
+	 * smallest step IsStoneBackground accepts, so a pixel without such a neighbour is no stone outline, and
 	 * pixels inside surfaces seen at moderate angles leave after these 8 taps, before their normal is rebuilt.
 	 */
-	bool HasFartherNeighbour(Texture2D<float> sceneDepth, int2 pixel, float centerDepth)
+	bool HasFartherNeighbour(Texture2D<float> sceneDepth, int2 pixel, float centerDepth, float planeStep)
 	{
-		const float threshold = max(EdgeThresholdMin, DepthBias);
+		const float threshold = planeStep;
 		[unroll] for (int y = -1; y <= 1; ++y)
 		{
 			[unroll] for (int x = -1; x <= 1; ++x)
@@ -428,12 +446,13 @@ namespace SSDMSilhouette
 	}
 
 	/**
-	 * OutlineDirection for a stone pixel, with IsStoneBackground as the background test: the same 5x5 window,
-	 * render-area skip, membership on the 8 neighbours and cancellation rule. `largestStep` is the largest view-depth
+	 * OutlineDirection for a stone pixel, with IsStoneBackground (`outlineGap`, `planeStep`) as the background test:
+	 * the same 5x5 window, render-area skip, membership on the 8 neighbours and cancellation rule. `largestStep` is
+	 * the largest view-depth
 	 * step from `basePoint` to a background 8-neighbour (0 when there is none), from which the scatter caps the
 	 * stone's height (spec 012 R2).
 	 */
-	bool StoneOutlineDirection(Texture2D<float> sceneDepth, int2 pixel, float3 basePoint, float3 normal, float outlineGap, out float2 direction, out float largestStep)
+	bool StoneOutlineDirection(Texture2D<float> sceneDepth, int2 pixel, float3 basePoint, float3 normal, float outlineGap, float planeStep, out float2 direction, out float largestStep)
 	{
 		float2 sum = 0.0;
 		bool outline = false;
@@ -446,7 +465,7 @@ namespace SSDMSilhouette
 				[branch] if ((x != 0 || y != 0) && InRenderArea(neighbour))
 				{
 					const float3 position = ViewPosition(float2(neighbour), sceneDepth[neighbour]);
-					if (IsStoneBackground(position, basePoint, normal, outlineGap)) {
+					if (IsStoneBackground(position, basePoint, normal, outlineGap, planeStep)) {
 						sum += float2(x, y);
 						if (abs(x) <= 1 && abs(y) <= 1) {
 							outline = true;
@@ -477,21 +496,22 @@ namespace SSDMSilhouette
 
 	/**
 	 * Whether a stone's column covers the pixel at view position `position` (spec 001 R3): the column passes in
-	 * front of what is there, and what is there lies past the outline (IsStoneBackground) rather than on the
-	 * stone's own surface within the Outline Depth Gap. Pixels the column passes behind (a nearer object) or over
-	 * its own surface are not covered, and the walk goes on. `basePoint` is the outline's polygon point, which its
-	 * neighbours in the depth buffer are compared with.
+	 * front of what is there, by DepthBias or, nearer the camera where depth is finer, by `planeStep`
+	 * (OwnPlaneStep) when that is smaller, and what is there lies past the outline (IsStoneBackground) rather
+	 * than on the stone's own surface within the Outline Depth Gap. Pixels the column passes behind (a nearer
+	 * object) or over its own surface are not covered, and the walk goes on. `basePoint` is the outline's polygon
+	 * point, which its neighbours in the depth buffer are compared with.
 	 */
-	bool ColumnCovers(float3 position, float columnDepth, float3 basePoint, float3 normal, float outlineGap)
+	bool ColumnCovers(float3 position, float columnDepth, float3 basePoint, float3 normal, float outlineGap, float planeStep)
 	{
-		return position.z > columnDepth + DepthBias && IsStoneBackground(position, basePoint, normal, outlineGap);
+		return position.z > columnDepth + min(DepthBias, planeStep) && IsStoneBackground(position, basePoint, normal, outlineGap, planeStep);
 	}
 
 	/**
 	 * Whether a stone's column walk claims any pixel (the scatter's walk without claiming): at each step, either
 	 * sample of the band across the column (BandHalfWidth along `tangent`, the outline's tangent).
 	 */
-	bool ColumnClaimsAny(Texture2D<float> sceneDepth, int2 source, float2 direction, float2 tangent, float steps, float reach, float3 basePoint, float3 normal, float startDepth, float tipDepth, float outlineGap)
+	bool ColumnClaimsAny(Texture2D<float> sceneDepth, int2 source, float2 direction, float2 tangent, float steps, float reach, float3 basePoint, float3 normal, float startDepth, float tipDepth, float outlineGap, float planeStep)
 	{
 		const float2 bandOffset = tangent * BandHalfWidth(tangent);
 		[loop] for (float k = 1.0; k <= steps; k += 1.0)
@@ -503,9 +523,9 @@ namespace SSDMSilhouette
 			if (!insideA && !insideB)
 				return false;
 			const float columnDepth = ColumnDepth(k, reach, startDepth, tipDepth);
-			if (insideA && ColumnCovers(ViewPosition(float2(targetA), sceneDepth[targetA]), columnDepth, basePoint, normal, outlineGap))
+			if (insideA && ColumnCovers(ViewPosition(float2(targetA), sceneDepth[targetA]), columnDepth, basePoint, normal, outlineGap, planeStep))
 				return true;
-			if (insideB && ColumnCovers(ViewPosition(float2(targetB), sceneDepth[targetB]), columnDepth, basePoint, normal, outlineGap))
+			if (insideB && ColumnCovers(ViewPosition(float2(targetB), sceneDepth[targetB]), columnDepth, basePoint, normal, outlineGap, planeStep))
 				return true;
 		}
 		return false;
@@ -541,9 +561,9 @@ namespace SSDMSilhouette
 	/**
 	 * Smallest depth jump that marks a stone's outline against a background other than its own surface (spec 007
 	 * R10): the Outline Depth Gap scaled with the relief, so a stone does not extend over a surface lying within
-	 * its own height behind it. Its own plane farther on, on a surface seen along its length, counts past the
-	 * Outline Depth Gap alone (IsStoneBackground), so each stone extends over the stretch of wall behind it, as
-	 * it would hide it in reality.
+	 * its own height behind it. Its own plane farther on, on a surface seen at a grazing angle, counts past the
+	 * smaller OwnPlaneStep (IsStoneBackground), so each stone extends over the stretch of wall behind it, as it
+	 * would hide it in reality, from the camera to the wall's far end.
 	 */
 	float StoneOutlineGap(float contourHeight)
 	{
@@ -572,7 +592,7 @@ namespace SSDMSilhouette
 	 * contour height of the same sign, lies on the same surface (within the grazing-surface tolerance of
 	 * OutlineGap, scaled with its distance, since a wall seen along its length changes depth quickly along its
 	 * own outline) and is itself on the outline (the pixel one step outwards from it is background: for a stone
-	 * by IsStoneBackground from the neighbour, with the centre's `normal`; for a joint by depth alone). Its weight
+	 * by IsStoneBackground from the neighbour, with the centre's `normal` and OwnPlaneStep; for a joint by depth alone). Its weight
 	 * falls with its height's difference from the centre's, so a stone keeps its step against a lower stone,
 	 * and the sign test keeps its edge against a joint sharp. The centre has weight 1.
 	 */
@@ -603,7 +623,7 @@ namespace SSDMSilhouette
 			if (!InRenderArea(probe))
 				continue;
 			const float3 probePosition = ViewPosition(float2(probe), sceneDepth[probe]);
-			const bool probeIsBackground = contour > 0.0 ? IsStoneBackground(probePosition, position, normal, outlineGap) : IsBackgroundDepth(probePosition.z, depth, outlineGap);
+			const bool probeIsBackground = contour > 0.0 ? IsStoneBackground(probePosition, position, normal, outlineGap, OwnPlaneStep(footprint)) : IsBackgroundDepth(probePosition.z, depth, outlineGap);
 			if (!probeIsBackground)
 				continue;
 			const float difference = (neighbourContour - contour) / scale;

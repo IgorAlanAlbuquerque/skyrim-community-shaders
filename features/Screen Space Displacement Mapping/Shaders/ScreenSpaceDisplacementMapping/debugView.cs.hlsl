@@ -16,8 +16,8 @@
 //   whose claimed or unclaimed state changed since the last frame (blinking or partial coverage); with temporal
 //   AA it is expected only along an extension's outer edge, which moves with the jitter.
 // Mode 3, contour (the scatter's decision, with its helpers: the height smoothed along the outline, the 5x5
-//   direction, a stone's background past its relief or on its own plane farther on past the Outline Depth Gap
-//   with its height capped by that depth step, the stone's column starting at the drawn surface as far as the
+//   direction, a stone's background past its relief or on its own plane farther on past OwnPlaneStep with its
+//   height capped by that depth step, the stone's column starting at the drawn surface as far as the
 //   relief moves it along the line of sight, Masks2.y): on outline pixels, green where a stone extends, red where
 //   a joint cuts in, brightness = pixels moved / (VisualRange * 8), the green dimmed by the claim probability of a
 //   far sub-pixel stone. Where the scatter claims nothing, one colour per reason, in the order it tests them:
@@ -119,20 +119,21 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 
 	const float3 untrusted = float3(0.0, 0.45, 1.0);
 	const float footprint = SSDMSilhouette::PixelFootprint(SceneDepth, pixel, basePoint);
+	const float planeStep = SSDMSilhouette::OwnPlaneStep(footprint);
 	// Initialised for the compiler: every path that reads them sets them first
 	float outlineGap = 0.0;
 	float2 outward = 0.0;
 	float3 normal = float3(0.0, 0.0, -1.0);
 	if (contour > 0.0) {
 		// Stone: background past its relief or on its own plane farther on, which needs the normal first
-		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, pixel, basePoint.z))
+		if (!SSDMSilhouette::HasFartherNeighbour(SceneDepth, pixel, basePoint.z, planeStep))
 			return dim;
 		outlineGap = SSDMSilhouette::StoneOutlineGap(contour);
 		// Without a normal the plane test cannot run: an outline by depth alone is one the scatter leaves
 		if (!SSDMSilhouette::ReconstructNormal(SceneDepth, pixel, basePoint, normal))
 			return SSDMSilhouette::OutlineDirection(SceneDepth, pixel, basePoint.z, outlineGap, outward) ? untrusted : dim;
 		float largestStep;
-		if (!SSDMSilhouette::StoneOutlineDirection(SceneDepth, pixel, basePoint, normal, outlineGap, outward, largestStep))
+		if (!SSDMSilhouette::StoneOutlineDirection(SceneDepth, pixel, basePoint, normal, outlineGap, planeStep, outward, largestStep))
 			return dim;
 		contour = SSDMSilhouette::SmoothedContour(SceneDepth, Masks2Texture, pixel, contour, basePoint.z, footprint, outward, normal, outlineGap);
 		contour = min(contour, largestStep / max(EdgeThresholdScale, 1e-3));
@@ -155,7 +156,7 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 	const int2 first = SSDMSilhouette::PixelAlong(pixel, outward, 1.0);
 	const int2 second = SSDMSilhouette::PixelAlong(pixel, outward, 2.0);
 	const bool firstIsBackground = delta > 0.0 ?
-	                                   SSDMSilhouette::IsStoneBackground(SSDMSilhouette::ViewPosition(float2(first), SceneDepth[first]), basePoint, normal, outlineGap) :
+	                                   SSDMSilhouette::IsStoneBackground(SSDMSilhouette::ViewPosition(float2(first), SceneDepth[first]), basePoint, normal, outlineGap, planeStep) :
 	                                   IsBackground(first, basePoint.z, outlineGap);
 	const int2 behind = firstIsBackground ? first : second;
 
@@ -172,7 +173,7 @@ float3 ContourColor(int2 pixel, float storedContour, float depthOffset)
 		const float steps = min(max(round(reach), 1.0), (float)min(MaxSilhouettePixels, 127u));
 		const float drawnOffset = SSDMSilhouette::ColumnDepthOffset(depthOffset, basePoint, normal, contour);
 		if (!SSDMSilhouette::ColumnClaimsAny(SceneDepth, pixel, direction, float2(-outward.y, outward.x), steps, reach, basePoint, normal,
-				SSDMSilhouette::DrawnDepth(basePoint.z, drawnOffset), SSDMSilhouette::DrawnDepth(contourVector.z, drawnOffset), outlineGap))
+				SSDMSilhouette::DrawnDepth(basePoint.z, drawnOffset), SSDMSilhouette::DrawnDepth(contourVector.z, drawnOffset), outlineGap, planeStep))
 			return kEmptyColumn;
 		return float3(0.0, lerp(0.35, 1.0, saturate(reach / range)) * claimProbability, 0.0);
 	}
