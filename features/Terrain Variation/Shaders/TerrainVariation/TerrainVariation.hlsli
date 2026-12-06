@@ -249,6 +249,15 @@ inline float4 StochasticEffectBias(Texture2D tex, SamplerState samp, float2 uv, 
 	return StochasticBlendColorTaps(s1, s2, offsets, colorTexture, linearInput);
 }
 
+// Mirrors StochasticEffectBias with explicit gradients: Lighting.hlsl passes the unshifted surface's, so parallax
+// does not raise the mip on relief borders
+inline float4 StochasticEffectGrad(Texture2D tex, SamplerState samp, float2 uv, StochasticOffsets offsets, float2 ddxUv, float2 ddyUv, bool colorTexture = false, bool linearInput = false)
+{
+	float4 s1 = tex.SampleGrad(samp, uv + offsets.offset1, ddxUv, ddyUv);
+	float4 s2 = tex.SampleGrad(samp, uv + offsets.offset2, ddxUv, ddyUv);
+	return StochasticBlendColorTaps(s1, s2, offsets, colorTexture, linearInput);
+}
+
 // Stochastic sampling for parallax/height; same offsets as albedo so height stays aligned.
 inline float4 StochasticEffectParallax(Texture2D tex, SamplerState samp, float2 uv, float mipLevel, StochasticOffsets offsets)
 {

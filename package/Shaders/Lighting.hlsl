@@ -1107,6 +1107,18 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float2 uv = input.TexCoord0.xy;
 	float2 uvOriginal = uv;
+#	if defined(EMAT)
+	// The polygon's texture-coordinate derivatives, taken before the parallax below rewrites uv. Parallax shifts the
+	// coordinates per pixel, and the shift jumps where the ray passes from a stone to a joint, so the hardware's
+	// derivatives of the shifted coordinates spike there and raise the mip in 2x2-pixel blocks along every relief
+	// border. Samples of a surface parallax can shift take their level of detail from these instead (SampleGrad
+	// keeps anisotropic filtering); where the coordinates are not shifted both give the same result. The bias pair
+	// carries exp2(MipBias), as SampleBias would raise the level.
+	const float2 parallaxDdx = ddx(uvOriginal);
+	const float2 parallaxDdy = ddy(uvOriginal);
+	const float2 parallaxBiasDdx = parallaxDdx * exp2(SharedData::MipBias);
+	const float2 parallaxBiasDdy = parallaxDdy * exp2(SharedData::MipBias);
+#	endif
 
 	// Lattice cell comes from the geometric UV, before the parallax block below rewrites uv.
 #	if !defined(LANDSCAPE) && (defined(TERRAIN_VARIATION_MESH) || defined(EMAT))
@@ -1160,6 +1172,40 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		define MESH_TV_SAMPLE(DEST, TEX, SAMP, UV) DEST = TEX.Sample(SAMP, UV)
 #		define MESH_TV_SAMPLE_BIAS(DEST, TEX, SAMP, UV) DEST = TEX.SampleBias(SAMP, UV, SharedData::MipBias)
 #		define MESH_TV_HEIGHT(DEST, TEX, SAMP, UV, MIP, CHANNEL) DEST = TEX.SampleLevel(SAMP, UV, MIP)[CHANNEL]
+#	endif
+
+	// Samples of a surface parallax can shift: under EMAT they take their level of detail from the unshifted
+	// coordinates' derivatives DDX and DDY (without bias; the bias forms scale them by exp2(MipBias)); elsewhere
+	// they are the calls above.
+#	if defined(EMAT) && defined(TERRAIN_VARIATION_MESH) && !defined(LANDSCAPE)
+#		define MESH_TV_SAMPLE_GRAD(DEST, TEX, SAMP, UV, DDX, DDY)                                              \
+			{                                                                                                   \
+				[branch] if (applyMeshTV) { DEST = StochasticEffectGrad(TEX, SAMP, UV, meshOffset, DDX, DDY); } \
+				else                                                                                            \
+				{                                                                                               \
+					DEST = TEX.SampleGrad(SAMP, UV, DDX, DDY);                                                  \
+				}                                                                                               \
+			}
+#		define MESH_TV_SAMPLE_BIAS_GRAD(DEST, TEX, SAMP, UV, DDX, DDY)                                                                     \
+			{                                                                                                                               \
+				const float biasScale = exp2(SharedData::MipBias);                                                                          \
+				[branch] if (applyMeshTV) { DEST = StochasticEffectGrad(TEX, SAMP, UV, meshOffset, (DDX) * biasScale, (DDY) * biasScale); } \
+				else                                                                                                                        \
+				{                                                                                                                           \
+					DEST = TEX.SampleGrad(SAMP, UV, (DDX) * biasScale, (DDY) * biasScale);                                                  \
+				}                                                                                                                           \
+			}
+#	elif defined(EMAT)
+#		define MESH_TV_SAMPLE_GRAD(DEST, TEX, SAMP, UV, DDX, DDY) DEST = TEX.SampleGrad(SAMP, UV, DDX, DDY)
+#		define MESH_TV_SAMPLE_BIAS_GRAD(DEST, TEX, SAMP, UV, DDX, DDY) DEST = TEX.SampleGrad(SAMP, UV, (DDX) * exp2(SharedData::MipBias), (DDY) * exp2(SharedData::MipBias))
+#	else
+#		define MESH_TV_SAMPLE_GRAD(DEST, TEX, SAMP, UV, DDX, DDY) MESH_TV_SAMPLE(DEST, TEX, SAMP, UV)
+#		define MESH_TV_SAMPLE_BIAS_GRAD(DEST, TEX, SAMP, UV, DDX, DDY) MESH_TV_SAMPLE_BIAS(DEST, TEX, SAMP, UV)
+#	endif
+#	if defined(EMAT)
+#		define PARALLAX_SAMPLE(TEX, SAMP, UV) TEX.SampleGrad(SAMP, UV, parallaxDdx, parallaxDdy)
+#	else
+#		define PARALLAX_SAMPLE(TEX, SAMP, UV) TEX.Sample(SAMP, UV)
 #	endif
 
 #	if defined(EMAT)
@@ -1287,7 +1333,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #		if defined(ENVMAP) || defined(MULTI_LAYER_PARALLAX) || defined(EYE)
 	float4 envMaskSample;
-	MESH_TV_SAMPLE(envMaskSample, TexEnvMaskSampler, SampEnvMaskSampler, uv);
+	MESH_TV_SAMPLE_GRAD(envMaskSample, TexEnvMaskSampler, SampEnvMaskSampler, uv, parallaxDdx, parallaxDdy);
 	float envMaskBase = envMaskSample.x;
 	if (SharedData::extendedMaterialSettings.EnableComplexMaterial) {
 		const float kMaskEpsilon = (4.0 / 255.0);
@@ -1313,7 +1359,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 				if (SharedData::extendedMaterialSettings.EnableShadows && parallaxShadowQuality > 0.0) {
 					MESH_TV_HEIGHT(sh0, TexEnvMaskSampler, SampEnvMaskSampler, uv, mipLevel, 3);
 				}
-				MESH_TV_SAMPLE(complexMaterialColor, TexEnvMaskSampler, SampEnvMaskSampler, uv);
+				MESH_TV_SAMPLE_GRAD(complexMaterialColor, TexEnvMaskSampler, SampEnvMaskSampler, uv, parallaxDdx, parallaxDdy);
 			} else {
 				complexMaterialColor = envMaskSample;
 			}
@@ -1327,7 +1373,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	[branch] if ((PBRFlags & PBR::Flags::HasFeatureTexture0) != 0)
 	{
 		float4 sampledCoatProperties;
-		MESH_TV_SAMPLE(sampledCoatProperties, TexRimSoftLightWorldMapOverlaySampler, SampRimSoftLightWorldMapOverlaySampler, uv);
+		MESH_TV_SAMPLE_GRAD(sampledCoatProperties, TexRimSoftLightWorldMapOverlaySampler, SampRimSoftLightWorldMapOverlaySampler, uv, parallaxDdx, parallaxDdy);
 		sampledCoatColor.rgb *= Color::Albedo(Color::LinearSRGBToWorking(sampledCoatProperties.rgb));
 		sampledCoatColor.a *= sampledCoatProperties.a;
 	}
@@ -1385,9 +1431,18 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif  // defined(SPARKLE) || !defined(PROJECTED_UV)
 
 	float2 diffuseUv = uv;
+#	if defined(EMAT)
+	// Unshifted derivatives of the colour and RMAOS coordinates (projected ones under SPARKLE)
+	float2 diffuseDdx = parallaxDdx;
+	float2 diffuseDdy = parallaxDdy;
+#	endif
 
 #	if defined(SPARKLE)
 	diffuseUv = ProjectedUVParams2.yy * input.TexCoord0.zw;
+#		if defined(EMAT)
+	diffuseDdx = ddx(diffuseUv);
+	diffuseDdy = ddy(diffuseUv);
+#		endif
 #	endif  // SPARKLE
 
 #	if defined(LANDSCAPE)
@@ -1555,7 +1610,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 #	if defined(LANDSCAPE)
-#		if defined(TERRAIN_VARIATION)
+#		if defined(EMAT) && defined(TERRAIN_VARIATION)
+#			define SampleTerrain(TEX, SAMP, UV, OFFSET) StochasticEffectGrad(TEX, SAMP, UV, OFFSET, parallaxBiasDdx, parallaxBiasDdy)
+#			define SampleTerrainColor(TEX, SAMP, UV, OFFSET, PBR) StochasticEffectGrad(TEX, SAMP, UV, OFFSET, parallaxBiasDdx, parallaxBiasDdy, true, PBR)
+#		elif defined(EMAT)
+#			define SampleTerrain(TEX, SAMP, UV, OFFSET) TEX.SampleGrad(SAMP, UV, parallaxBiasDdx, parallaxBiasDdy)
+#			define SampleTerrainColor(TEX, SAMP, UV, OFFSET, PBR) ColorManagement::DiffuseToWorking(TEX.SampleGrad(SAMP, UV, parallaxBiasDdx, parallaxBiasDdy), PBR)
+#		elif defined(TERRAIN_VARIATION)
 #			define SampleTerrain(TEX, SAMP, UV, OFFSET) StochasticEffectBias(TEX, SAMP, UV, OFFSET, SharedData::MipBias)
 #			define SampleTerrainColor(TEX, SAMP, UV, OFFSET, PBR) StochasticEffectBias(TEX, SAMP, UV, OFFSET, SharedData::MipBias, true, PBR)
 #		else
@@ -1591,7 +1652,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 #	else  // Non-landscape code
 	float4 sampledBaseColor;
-	MESH_TV_SAMPLE_BIAS(sampledBaseColor, TexColorSampler, SampColorSampler, diffuseUv);
+	MESH_TV_SAMPLE_BIAS_GRAD(sampledBaseColor, TexColorSampler, SampColorSampler, diffuseUv, diffuseDdx, diffuseDdy);
 #		if defined(ENABLE_LL) && defined(FACEGEN)
 	sampledBaseColor.rgb = GetFacegenBaseColor(sampledBaseColor.rgb, uv);
 #		elif defined(ENABLE_LL) && defined(FACEGEN_RGB_TINT)
@@ -1600,10 +1661,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	baseColor = Permutation::BaseTextureIsWorking ? sampledBaseColor : ColorManagement::DiffuseToWorking(sampledBaseColor, PBRTextures);
 	baseColor.rgb = Color::Albedo(baseColor.rgb);
 	float4 normalColor;
-	MESH_TV_SAMPLE_BIAS(normalColor, TexNormalSampler, SampNormalSampler, uv);
+	MESH_TV_SAMPLE_BIAS_GRAD(normalColor, TexNormalSampler, SampNormalSampler, uv, parallaxDdx, parallaxDdy);
 	normal = normalColor;
 #		if defined(TRUE_PBR)
-	MESH_TV_SAMPLE_BIAS(rawRMAOS, TexRMAOSSampler, SampRMAOSSampler, diffuseUv);
+	MESH_TV_SAMPLE_BIAS_GRAD(rawRMAOS, TexRMAOSSampler, SampRMAOSSampler, diffuseUv, diffuseDdx, diffuseDdy);
 	rawRMAOS *= float4(PBRParams1.x, 1, 1, PBRParams1.z);
 	if ((PBRFlags & PBR::Flags::Glint) != 0) {
 		glintParameters = MultiLayerParallaxData;
@@ -1680,7 +1741,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		else
 	normal.xyz = normal.xzy * 2.0.xxx + -1.0.xxx;
 	normal.w = 1;
-	glossiness = TexSpecularSampler.Sample(SampSpecularSampler, uv).x;
+	glossiness = PARALLAX_SAMPLE(TexSpecularSampler, SampSpecularSampler, uv).x;
 #		endif  // LODLANDNOISE
 #	elif (defined(SNOW) && defined(LANDSCAPE))
 	normal.xyz = GetLandNormal(landSnowMask1, normal.xyz, uv, SampNormalSampler, TexNormalSampler);
@@ -1855,7 +1916,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if !defined(LANDSCAPE)
 	[branch] if (HasBackLighting())
 	{
-		backLightColor = TexBackLightSampler.Sample(SampBackLightSampler, uv);
+		backLightColor = PARALLAX_SAMPLE(TexBackLightSampler, SampBackLightSampler, uv);
 #		if defined(CS_HAIR_SHADING)
 		if (useHairFlowMap) {
 			backLightColor = 0.0f;
@@ -1865,7 +1926,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	[branch] if (HasRimLighting() || HasSoftLighting())
 	{
-		rimSoftLightColor = TexRimSoftLightWorldMapOverlaySampler.Sample(SampRimSoftLightWorldMapOverlaySampler, uv);
+		rimSoftLightColor = PARALLAX_SAMPLE(TexRimSoftLightWorldMapOverlaySampler, SampRimSoftLightWorldMapOverlaySampler, uv);
 	}
 #	endif
 
@@ -2158,7 +2219,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		material.SubsurfaceBalance = LightingEffectParams.x;
 		[branch] if ((PBRFlags & PBR::Flags::HasFeatureTexture0) != 0)
 		{
-			float4 sampledSubsurfaceProperties = TexRimSoftLightWorldMapOverlaySampler.Sample(SampRimSoftLightWorldMapOverlaySampler, uv);
+			float4 sampledSubsurfaceProperties = PARALLAX_SAMPLE(TexRimSoftLightWorldMapOverlaySampler, SampRimSoftLightWorldMapOverlaySampler, uv);
 
 			material.SubsurfaceColor *= Color::Albedo(Color::LinearSRGBToWorking(sampledSubsurfaceProperties.xyz));
 			material.SubsurfaceColor *= Color::LinearToPBRMaterial(pbrVertexColor);
@@ -2200,13 +2261,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		material.FuzzRoughness = MaterialObjectRGBScale.w;
 		[branch] if ((PBRFlags & PBR::Flags::HasFeatureTexture1) != 0)
 		{
-			float4 sampledFuzzProperties = TexBackLightSampler.Sample(SampBackLightSampler, uv);
+			float4 sampledFuzzProperties = PARALLAX_SAMPLE(TexBackLightSampler, SampBackLightSampler, uv);
 			material.FuzzColor *= Color::LinearSRGBToWorking(sampledFuzzProperties.xyz);
 			material.FuzzWeight *= sampledFuzzProperties.w;
 		}
 		[branch] if ((PBRFlags & PBR::Flags::HasFuzzRoughnessTexture) != 0)
 		{
-			material.FuzzRoughness = TexParallaxSampler.Sample(SampParallaxSampler, uv).g;
+			material.FuzzRoughness = PARALLAX_SAMPLE(TexParallaxSampler, SampParallaxSampler, uv).g;
 		}
 		material.FuzzWeight = lerp(material.FuzzWeight, 0, projectedMaterialWeight);
 	}
@@ -2642,8 +2703,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 	dirLightContext.lightDisk = LightDisk::DirectionalSource();
 
+#	if defined(EMAT)
+	float2 uvOriginal_ddx = parallaxDdx;
+	float2 uvOriginal_ddy = parallaxDdy;
+#	else
 	float2 uvOriginal_ddx = ddx(uvOriginal);
 	float2 uvOriginal_ddy = ddy(uvOriginal);
+#	endif
 	EvaluateLighting(dirLightContext, material,
 		tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, dirLightOutput);
 	dirLightOutput.transmission *= dirTransmissionContactShadow;
@@ -2881,7 +2947,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 	[branch] if (hasEmissive)
 	{
-		float3 glowColor = ColorManagement::TextureToWorking(TexGlowSampler.Sample(SampGlowSampler, uv).xyz, PBRTextures) * SharedData::linearLightingSettings.glowmapMult;
+		float3 glowColor = ColorManagement::TextureToWorking(PARALLAX_SAMPLE(TexGlowSampler, SampGlowSampler, uv).xyz, PBRTextures) * SharedData::linearLightingSettings.glowmapMult;
 
 #		if defined(TRUE_PBR)
 		float3 emitVertexColor = PBR::ApplyVertexAOStrength(ColorManagement::PBRVertexColorToLinear(input.Color.xyz), SharedData::truePBRSettings.VertexAOStrength);
